@@ -7,6 +7,7 @@ import cv2
 import re
 import os
 import argparse
+import random
 import numpy as np
 import lietorch
 import resource
@@ -14,7 +15,7 @@ rlimit = resource.getrlimit(resource.RLIMIT_NOFILE)
 resource.setrlimit(resource.RLIMIT_NOFILE, (100000, rlimit[1]))
 
 from tqdm import tqdm
-from torch.multiprocessing import Process, Queue
+from torch.multiprocessing import Event, Process, Queue
 from hi2 import Hi2
 
 
@@ -27,7 +28,7 @@ def show_image(image, depth_prior, depth, normal):
     cv2.waitKey(1)
 
 
-def mono_stream(queue, imagedir, calib, undistort=False, cropborder=False, start=0, length=100000):
+def mono_stream(queue, done_event, imagedir, calib, undistort=False, cropborder=False, start=0, length=100000):
     """ image generator """
     RES = 341 * 640
 
@@ -60,7 +61,9 @@ def mono_stream(queue, imagedir, calib, undistort=False, cropborder=False, start
         is_last = (t == len(image_list)-1)
         queue.put((t, image[None], intrinsics[None], is_last))
 
-    time.sleep(10)
+    # Tensor storage is rebuilt through this process's resource sharer. Keep it
+    # alive until the consumer has received the final queued frame.
+    done_event.wait()
 
 
 def save_trajectory(hi2, traj_full, imagedir, output, start=0):
@@ -96,14 +99,20 @@ if __name__ == '__main__':
 
     parser.add_argument("--start", type=int, default=0, help="start frame")
     parser.add_argument("--length", type=int, default=100000, help="number of frames to process")
+    parser.add_argument("--seed", type=int, default=0, help="random seed for reproducible comparisons")
 
     args = parser.parse_args()
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
     os.makedirs(args.output, exist_ok=True)
     torch.multiprocessing.set_start_method('spawn')
 
     hi2 = None
     queue = Queue(maxsize=8)
-    reader = Process(target=mono_stream, args=(queue, args.imagedir, args.calib, args.undistort, args.cropborder, args.start, args.length))
+    reader_done = Event()
+    reader = Process(target=mono_stream, args=(queue, reader_done, args.imagedir, args.calib, args.undistort, args.cropborder, args.start, args.length))
     reader.start()
 
     N = len(os.listdir(args.imagedir))
@@ -130,6 +139,7 @@ if __name__ == '__main__':
             pbar.close()
             break
 
+    reader_done.set()
     reader.join()
 
     traj = hi2.terminate()

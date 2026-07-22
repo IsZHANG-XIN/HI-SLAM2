@@ -78,6 +78,12 @@ class Hi2:
                 'normals':  self.video.normals[viz_idx.cpu()],
                 'depths':   1./self.video.disps_up[viz_idx.cpu()],
                 'intrinsics':   self.video.intrinsics[viz_idx].to(device='cpu') * 8,
+                'pose_cov': self.video.pose_cov[viz_idx].cpu(),
+                'pose_unc_px': self.video.pose_unc_px[viz_idx].cpu(),
+                'pose_unc_valid': self.video.pose_unc_valid[viz_idx].cpu(),
+                'pose_unc_num_edges': self.video.pose_unc_num_edges[viz_idx].cpu(),
+                'pose_unc_num_pixels': self.video.pose_unc_num_pixels[viz_idx].cpu(),
+                'pose_unc_condition': self.video.pose_unc_condition[viz_idx].cpu(),
                 'pose_updates':  dposes.to(device='cpu') if dposes is not None else None,
                 'scale_updates': dscale.to(device='cpu') if dscale is not None else None}
         self.gs.process_track_data(data)
@@ -146,8 +152,9 @@ class Hi2:
 
         # global bundle adjustment
         poses_pre = self.video.poses[:self.video.counter.value].clone()
-        self.backend(4)
-        self.backend(8)
+        unc_cfg=self.config.get("Tracking",{}).get("pose_uncertainty",{})
+        self.backend(4, estimate_uncertainty=False)
+        self.backend(8, estimate_uncertainty=unc_cfg.get("active",False) and unc_cfg.get("recompute_after_full_ba",True))
         del self.backend
         poses_pos = self.video.poses[:self.video.counter.value].clone()
         dposes = SE3(poses_pos).inv() * SE3(poses_pre)

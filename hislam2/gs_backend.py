@@ -1,4 +1,7 @@
 import random
+import os
+import csv
+import json
 import time
 import numpy as np
 import torch
@@ -14,6 +17,7 @@ from gaussian.scene.gaussian_model import GaussianModel
 from gaussian.utils.graphics_utils import getProjectionMatrix2
 from gaussian.utils.slam_utils import update_pose, to_se3_vec, get_loss_normal, get_loss_mapping_rgbd
 from gaussian.utils.camera_utils import Camera
+from gaussian.utils.hard_keyframe_scheduler import HardKeyframeScheduler
 from gaussian.utils.eval_utils import eval_rendering, eval_rendering_kf
 from gaussian.gui import gui_utils, slam_gui
 
@@ -31,6 +35,10 @@ class GSBackEnd(mp.Process):
 
         self.opt_params = munchify(config["opt_params"])
         self.config["Training"]["monocular"] = False
+        self.scheduler_cfg = config.get("Training", {}).get("hard_keyframe_scheduler", {})
+        self.scheduler_active = self.scheduler_cfg.get("active", False)
+        self.scheduler = HardKeyframeScheduler(self.scheduler_cfg, self.scheduler_active)
+        self.pose_prior_weight = config.get("opt_params", {}).get("pose_prior_weight", 1e-3)
 
         self.gaussians = GaussianModel(sh_degree=0, config=self.config)
         self.gaussians.init_lr(6.0)
@@ -100,6 +108,13 @@ class GSBackEnd(mp.Process):
             idx = packet['tstamp'][i].item()
             tstamp = packet['tstamp'][i].item()
             viewpoint = Camera.init_from_tracking(packet["images"][i]/255.0, packet["depths"][i], packet["normals"][i], w2c[i], idx, self.projection_matrix, self.K, tstamp)
+            viewpoint.pose_cov = packet.get("pose_cov", torch.eye(6).unsqueeze(0))[i].to(viewpoint.device)
+            viewpoint.pose_unc_px = float(packet.get("pose_unc_px", torch.zeros(len(packet['viz_idx'])))[i])
+            viewpoint.pose_unc_valid = bool(packet.get("pose_unc_valid", torch.zeros(len(packet['viz_idx']),dtype=torch.bool))[i])
+            viewpoint.pose_unc_num_edges = int(packet.get("pose_unc_num_edges", torch.zeros(len(packet['viz_idx'])))[i])
+            viewpoint.pose_unc_num_pixels = int(packet.get("pose_unc_num_pixels", torch.zeros(len(packet['viz_idx'])))[i])
+            viewpoint.pose_unc_condition = float(packet.get("pose_unc_condition", torch.zeros(len(packet['viz_idx'])))[i])
+            self.scheduler.register_keyframe(idx)
             if idx not in self.current_window:
                 self.current_window = [idx] + self.current_window[:-1] if len(self.current_window) > 10 else [idx] + self.current_window
                 if not self.initialized:
@@ -201,6 +216,101 @@ class GSBackEnd(mp.Process):
         Log("Initialized map")
         return render_pkg
 
+    @torch.no_grad()
+    def _update_scheduler_stats(self, view, image, depth, step):
+        gt=view.original_image.to(image.device)
+        rgb=(1-self.opt_params.lambda_dssim)*l1_loss(image,gt)+self.opt_params.lambda_dssim*(1-ssim(image,gt))
+        gt_depth=view.depth.to(depth.device)[None]
+        mask=(gt_depth>.01)&(depth>.01)
+        dep=torch.abs(1/depth[mask]-1/gt_depth[mask]).mean() if mask.any() else None
+        normal=get_loss_normal(depth,view)
+        coverage=(depth>.01).float().mean()
+        self.scheduler.update_stats(view.uid,float(rgb),float(dep) if dep is not None and torch.isfinite(dep) else None,float(normal) if torch.isfinite(normal) else None,float(coverage),step)
+
+    def _pose_prior(self, view):
+        if not (self.scheduler_cfg.get("use_pose_prior",True) and view.pose_unc_valid): return view.cam_trans_delta.sum()*0
+        cov=.5*(view.pose_cov+view.pose_cov.T); vals,vecs=torch.linalg.eigh(cov.double())
+        vals=vals.clamp(1e-6,1e2)  # precision eigenvalues are <= 1e6
+        precision=(vecs*vals.reciprocal().unsqueeze(0))@vecs.T
+        current=torch.cat([view.cam_trans_delta,view.cam_rot_delta])
+        xi=(view.pose_delta_accum.detach()+current).double()
+        return (xi@precision@xi).float()
+
+    @torch.no_grad()
+    def _collect_refinement_metrics(self, update_stats=False, step=0):
+        """Render every keyframe for paired before/after ablation diagnostics."""
+        metrics = {}
+        for uid, view in self.viewpoints.items():
+            pkg = render(view, self.gaussians, self.background)
+            image, depth = pkg["render"], pkg["depth"]
+            image = torch.exp(view.exposure_a) * image + view.exposure_b
+            gt = view.original_image.to(image.device)
+            l1 = l1_loss(image, gt)
+            dssim = 1 - ssim(image, gt)
+            rgb = (1-self.opt_params.lambda_dssim)*l1 + self.opt_params.lambda_dssim*dssim
+            gt_depth = view.depth.to(depth.device)[None]
+            mask = (gt_depth > .01) & (depth > .01)
+            depth_error = torch.abs(1/depth[mask]-1/gt_depth[mask]).mean() if mask.any() else torch.tensor(float("nan"),device=depth.device)
+            normal_error = get_loss_normal(depth, view)
+            coverage = (depth > .01).float().mean()
+            metrics[int(uid)] = {
+                "rgb_error": float(rgb), "l1": float(l1), "dssim": float(dssim),
+                "depth_error": float(depth_error), "normal_error": float(normal_error),
+                "coverage": float(coverage), "pose_unc_px": float(view.pose_unc_px),
+                "pose_unc_valid": bool(view.pose_unc_valid),
+            }
+            if update_stats:
+                self.scheduler.update_stats(uid, float(rgb), float(depth_error) if torch.isfinite(depth_error) else None,
+                    float(normal_error) if torch.isfinite(normal_error) else None, float(coverage), step)
+        return metrics
+
+    @staticmethod
+    def _metric_summary(before, after, ids):
+        result = {"count": len(ids)}
+        for name in ("rgb_error", "depth_error", "normal_error", "coverage"):
+            pairs = [(before[i][name], after[i][name]) for i in ids
+                     if np.isfinite(before[i][name]) and np.isfinite(after[i][name])]
+            if not pairs:
+                continue
+            b, a = np.asarray(pairs).T
+            delta = a-b
+            result[name] = {"before_mean": float(b.mean()), "after_mean": float(a.mean()),
+                "delta_mean": float(delta.mean()),
+                "relative_change_percent": float(100*delta.mean()/(abs(b.mean())+1e-12)),
+                "improved_fraction": float((delta < 0).mean()) if name != "coverage" else float((delta > 0).mean())}
+        return result
+
+    def _save_ablation_metrics(self, before, after, pose_deltas, mode_acc):
+        save_dir = os.path.join(self.save_dir, "hard_scheduler")
+        os.makedirs(save_dir, exist_ok=True)
+        ids = sorted(set(before) & set(after))
+        valid = [i for i in ids if before[i]["pose_unc_valid"]]
+        groups = {"all": ids, "uncertainty_invalid": [i for i in ids if i not in valid]}
+        if valid:
+            order = sorted(valid, key=lambda i: before[i]["pose_unc_px"])
+            chunks = np.array_split(order, 3)
+            groups.update({"uncertainty_low": list(chunks[0]), "uncertainty_mid": list(chunks[1]), "uncertainty_high": list(chunks[2])})
+        report = {
+            "components": {"online_hard_replay": self.scheduler_cfg.get("online_hard_replay",True),
+                "offline_hard_refinement": self.scheduler_cfg.get("offline_hard_refinement",True),
+                "pose_reliability_gating": self.scheduler_cfg.get("use_pose_reliability_gating",True),
+                "pose_prior": self.scheduler_cfg.get("use_pose_prior",True), "ratios": self.scheduler.ratios},
+            "paired_improvement": {name:self._metric_summary(before,after,gids) for name,gids in groups.items()},
+            "mode_statistics": mode_acc,
+        }
+        with open(os.path.join(save_dir,"ablation_metrics.json"),"w") as f: json.dump(report,f,indent=2)
+        fields=["kf_id","pose_unc_px","pose_unc_valid","sample_count","map_sample_count","pose_sample_count","joint_sample_count","translation_delta_norm","rotation_delta_norm"]
+        for metric in ("rgb_error","depth_error","normal_error","coverage"): fields += [f"{metric}_before",f"{metric}_after",f"{metric}_delta"]
+        with open(os.path.join(save_dir,"keyframe_improvement.csv"),"w",newline="") as f:
+            writer=csv.DictWriter(f,fieldnames=fields); writer.writeheader()
+            for uid in ids:
+                s=self.scheduler.stats[uid]; row={"kf_id":uid,"pose_unc_px":before[uid]["pose_unc_px"],"pose_unc_valid":before[uid]["pose_unc_valid"],
+                    "sample_count":s.sample_count,"map_sample_count":s.map_sample_count,"pose_sample_count":s.pose_sample_count,"joint_sample_count":s.joint_sample_count,**pose_deltas[uid]}
+                for metric in ("rgb_error","depth_error","normal_error","coverage"):
+                    row[f"{metric}_before"]=before[uid][metric]; row[f"{metric}_after"]=after[uid][metric]; row[f"{metric}_delta"]=after[uid][metric]-before[uid][metric]
+                writer.writerow(row)
+        return report
+
     def map(self, current_window, iters, prune=False):
         if len(current_window) == 0:
             return
@@ -221,7 +331,13 @@ class GSBackEnd(mp.Process):
             visibility_filter_acm = []
             radii_acm = []
 
-            viewpoints = viewpoint_stack + [random_viewpoint_stack[idx] for idx in torch.randperm(len(random_viewpoint_stack))[:2]]
+            if self.scheduler_active and self.scheduler_cfg.get("online_hard_replay",True):
+                self.scheduler.compute_priorities(self.viewpoints.values(),self.iteration_count)
+                hist=self.scheduler.sample_online_history([v.uid for v in random_viewpoint_stack],self.iteration_count)
+                viewpoints=viewpoint_stack+[self.viewpoints[i] for i in hist]
+            else:
+                viewpoints = viewpoint_stack + [random_viewpoint_stack[idx] for idx in torch.randperm(len(random_viewpoint_stack))[:2]]
+            weighted_losses=[]; reliabilities=[]
             for viewpoint in viewpoints:
                 render_pkg = render(viewpoint, self.gaussians, self.background)
                 image, viewspace_point_tensor, visibility_filter, radii, depth, n_touched = (
@@ -232,14 +348,21 @@ class GSBackEnd(mp.Process):
                     render_pkg["depth"],
                     render_pkg["n_touched"])
 
-                loss_mapping += self.lambda_dnormal * get_loss_normal(depth, viewpoint) / 10.
-                loss_mapping += get_loss_mapping_rgbd(self.config, image, depth, viewpoint)
+                view_loss=self.lambda_dnormal*get_loss_normal(depth,viewpoint)/10.+get_loss_mapping_rgbd(self.config,image,depth,viewpoint)
+                if self.scheduler_active:
+                    self._update_scheduler_stats(viewpoint,image.detach(),depth.detach(),self.iteration_count)
+                    r=self.scheduler.get_pose_reliability(viewpoint.uid) if self.scheduler_cfg.get("use_pose_reliability_gating",True) else 1.
+                    weighted_losses.append(r*view_loss); reliabilities.append(r)
+                else:
+                    loss_mapping += view_loss
                 viewspace_point_tensor_acm.append(viewspace_point_tensor)
                 visibility_filter_acm.append(visibility_filter)
                 radii_acm.append(radii)
 
             scaling = self.gaussians.get_scaling
             isotropic_loss = torch.abs(scaling - scaling.mean(dim=1).view(-1, 1))
+            if self.scheduler_active and weighted_losses:
+                loss_mapping=sum(weighted_losses)*len(weighted_losses)/(sum(reliabilities)+1e-8)
             loss_mapping += 10 * isotropic_loss.mean()
             loss_mapping.backward()
             ## Deinsifying / Pruning Gaussians
@@ -273,6 +396,9 @@ class GSBackEnd(mp.Process):
                 # self.gaussians.update_learning_rate(self.iteration_count)
 
     def color_refinement(self, iteration_total):
+        if self.scheduler_active and self.scheduler_cfg.get("offline_hard_refinement",True):
+            self._color_refinement_hard(iteration_total)
+            return
         Log("Starting color refinement")
 
         opt_params = []
@@ -321,9 +447,97 @@ class GSBackEnd(mp.Process):
                 self.keyframe_optimizers.zero_grad(set_to_none=True)
                 update_pose(viewpoint_cam)
 
+
             if self.use_gui and iteration % 50 == 0:
                 self.q_main2vis.put(gui_utils.GaussianPacket(gaussians=clone_obj(self.gaussians)))
-
             pbar.set_description(f"Global GS Refinement lr {lr:.3E} loss {loss.item():.3f}")
 
+        Log("Map refinement done")
+
+    def _color_refinement_hard(self, iteration_total):
+        pose_params=[]; exposure_params=[]
+        pose_lr=self.config['opt_params']['pose_lr']*self.scheduler_cfg.get('pose_lr_scale',.25)
+        for v in self.viewpoints.values():
+            v.pose_delta_accum.zero_()
+            pose_params += [{'params':[v.cam_rot_delta],'lr':pose_lr}, {'params':[v.cam_trans_delta],'lr':pose_lr}]
+            if self.config['Training'].get('compensate_exposure',False):
+                exposure_params += [{'params':[v.exposure_a],'lr':self.config['opt_params'].get('exposure_lr',.001)}, {'params':[v.exposure_b],'lr':self.config['opt_params'].get('exposure_lr',.001)}]
+        self.pose_optimizer=torch.optim.Adam(pose_params)
+        self.exposure_optimizer=torch.optim.Adam(exposure_params) if exposure_params else None
+        prescan=self.scheduler_cfg.get('prescan',True)
+        diagnostics=self.scheduler_cfg.get('save_ablation_metrics',True)
+        before_metrics=self._collect_refinement_metrics(update_stats=prescan,step=0) if prescan or diagnostics else {}
+        if prescan:
+            self.scheduler.compute_priorities(self.viewpoints.values(),0)
+            unc=[v.pose_unc_px for v in self.viewpoints.values() if v.pose_unc_valid]
+            print(f"[HARD-SCHED-INIT] keyframes={len(self.viewpoints)} valid_uncertainty={len(unc)}")
+        lr=0.; ids=list(self.viewpoints)
+        pose_budget=int(self.scheduler_cfg.get('pose_refinement_iterations', iteration_total))
+        pose_start=int(self.scheduler_cfg.get('pose_refinement_start', 1))
+        mode_acc={m:{"count":0,"data_loss_sum":0.,"pose_prior_sum":0.,"weighted_pose_prior_sum":0.,"translation_delta_norm_sum":0.,"rotation_delta_norm_sum":0.} for m in ('map-hard','pose-hard','uniform-joint')}
+        for iteration in (pbar:=trange(1,iteration_total+1)):
+            self.gaussians.optimizer.zero_grad(set_to_none=True); self.pose_optimizer.zero_grad(set_to_none=True)
+            if self.exposure_optimizer: self.exposure_optimizer.zero_grad(set_to_none=True)
+            self.scheduler.compute_priorities(self.viewpoints.values(),iteration)
+            uid,mode=self.scheduler.sample_refinement(ids,iteration); v=self.viewpoints[uid]
+            pkg=render(v,self.gaussians,self.background); image,depth=pkg['render'],pkg['depth']
+            image=torch.exp(v.exposure_a)*image+v.exposure_b; gt=v.original_image.cuda()
+            data=(1-self.opt_params.lambda_dssim)*l1_loss(image,gt)+self.opt_params.lambda_dssim*(1-ssim(image,gt))
+            data=data+get_loss_mapping_rgbd(self.config,image,depth,v)
+            data=data+self.lambda_dnormal*get_loss_normal(depth,v)*(1 if iteration<7000 else .5)
+            reliability=self.scheduler.get_pose_reliability(uid) if self.scheduler_cfg.get('use_pose_reliability_gating',True) else 1.
+            prior=self._pose_prior(v)
+            # Reliability describes pose trust, not RGB-D supervision. Scaling
+            # the whole data term also weakens Gaussian refinement.
+            loss=data
+            pose_enabled=pose_start <= iteration < pose_start + pose_budget
+            if mode!='map-hard' and pose_enabled: loss=loss+self.pose_prior_weight*prior
+            finite_loss=bool(torch.isfinite(loss).item())
+            if finite_loss and mode!='map-hard' and float(prior)>100*max(float(data),1e-12):
+                print(f"[HARD-SCHED-WARN] pose prior is >100x data loss: kf={uid} prior={float(prior):.4g} data={float(data):.4g}")
+            if finite_loss:
+                loss.backward()
+                if pose_enabled and mode in ('pose-hard','uniform-joint') and reliability != 1.:
+                    if v.cam_trans_delta.grad is not None:
+                        v.cam_trans_delta.grad.mul_(reliability)
+                    if v.cam_rot_delta.grad is not None:
+                        v.cam_rot_delta.grad.mul_(reliability)
+            else:
+                self.scheduler.mark_invalid_loss(uid)
+                print(f"[HARD-SCHED-WARN] skipping non-finite loss: iter={iteration} mode={mode} kf={uid}")
+            with torch.no_grad():
+                if finite_loss and mode in ('map-hard','uniform-joint'): self.gaussians.optimizer.step()
+                pose_step=finite_loss and pose_enabled and mode in ('pose-hard','uniform-joint')
+                if pose_step: self.pose_optimizer.step()
+                if finite_loss and self.exposure_optimizer and mode in ('map-hard','uniform-joint'): self.exposure_optimizer.step()
+                lr=self.gaussians.update_learning_rate(iteration)
+                if pose_step:
+                    increment=torch.cat([v.cam_trans_delta.detach(),v.cam_rot_delta.detach()]).clone()
+                    v.pose_delta_accum.add_(increment)
+                    update_pose(v)
+                if finite_loss: self._update_scheduler_stats(v,image.detach(),depth.detach(),iteration)
+                trans_norm=float(v.pose_delta_accum[:3].norm()); rot_norm=float(v.pose_delta_accum[3:].norm())
+                acc=mode_acc[mode]; acc.setdefault("invalid_loss_count",0)
+                if finite_loss:
+                    acc["count"]+=1; acc["data_loss_sum"]+=float(data); acc["pose_prior_sum"]+=float(prior)
+                    acc["weighted_pose_prior_sum"]+=float(self.pose_prior_weight*prior if mode!='map-hard' else 0.)
+                    acc["translation_delta_norm_sum"]+=trans_norm; acc["rotation_delta_norm_sum"]+=rot_norm
+                else: acc["invalid_loss_count"]+=1
+            if iteration % self.scheduler_cfg.get('log_interval',50)==0:
+                s=self.scheduler.stats[uid]
+                self.scheduler.record_trace(iteration,uid,mode,float(data),float(prior),trans_norm,rot_norm)
+                print(f"[HARD-SCHED] iter={iteration} mode={mode} kf={uid} pose_unc_px={v.pose_unc_px:.4f} reliability={s.pose_reliability:.3f} map_priority={s.map_priority:.3f} pose_priority={s.pose_priority:.3f} data_loss={float(data):.4f} pose_prior={float(prior):.4f} sample_count={s.sample_count}")
+            pbar.set_description(f"Global GS Refinement {mode} lr {lr:.3E} loss {float(loss):.3f}")
+        after_metrics=self._collect_refinement_metrics(update_stats=False) if diagnostics else {}
+        pose_deltas={int(v.uid):{"translation_delta_norm":float(v.pose_delta_accum[:3].norm()),"rotation_delta_norm":float(v.pose_delta_accum[3:].norm())} for v in self.viewpoints.values()}
+        for values in mode_acc.values():
+            n=max(1,values["count"])
+            for key in ("data_loss_sum","pose_prior_sum","weighted_pose_prior_sum","translation_delta_norm_sum","rotation_delta_norm_sum"):
+                values[key.replace("_sum","_mean")]=values[key]/n
+        ablation=self._save_ablation_metrics(before_metrics,after_metrics,pose_deltas,mode_acc) if diagnostics else None
+        summary=self.scheduler.save_statistics(os.path.join(self.save_dir,'hard_scheduler'),self.viewpoints.values()) if self.scheduler_cfg.get('save_statistics',True) else self.scheduler.totals
+        if ablation:
+            overall=ablation['paired_improvement']['all']
+            print(f"[HARD-ABLATION] rgb_delta={overall.get('rgb_error',{}).get('delta_mean',float('nan')):.6f} depth_delta={overall.get('depth_error',{}).get('delta_mean',float('nan')):.6f} normal_delta={overall.get('normal_error',{}).get('delta_mean',float('nan')):.6f} coverage_delta={overall.get('coverage',{}).get('delta_mean',float('nan')):.6f}")
+        print(f"[HARD-SCHED-SUMMARY] {summary}")
         Log("Map refinement done")

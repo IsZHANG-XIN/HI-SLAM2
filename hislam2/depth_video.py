@@ -33,6 +33,12 @@ class DepthVideo:
         self.disps_prior_up = torch.zeros(buffer, ht, wd, device="cpu", dtype=torch.float).share_memory_()
         self.intrinsics = torch.zeros(buffer, 4, device="cuda", dtype=torch.float).share_memory_()
         self.normals = torch.zeros(buffer, 3, ht, wd, device="cpu", dtype=torch.float)
+        self.pose_cov = torch.eye(6, device="cuda").unsqueeze(0).repeat(buffer, 1, 1).share_memory_()
+        self.pose_unc_px = torch.zeros(buffer, device="cuda").share_memory_()
+        self.pose_unc_valid = torch.zeros(buffer, device="cuda", dtype=torch.bool).share_memory_()
+        self.pose_unc_num_edges = torch.zeros(buffer, device="cuda", dtype=torch.int32).share_memory_()
+        self.pose_unc_num_pixels = torch.zeros(buffer, device="cuda", dtype=torch.int32).share_memory_()
+        self.pose_unc_condition = torch.zeros(buffer, device="cuda").share_memory_()
 
         ### feature attributes ###
         self.fmaps = torch.zeros(buffer, 1, 128, ht//8, wd//8, dtype=torch.half, device="cuda").share_memory_()
@@ -60,6 +66,12 @@ class DepthVideo:
         # self.dirty[index] = True
         self.tstamp[index] = item[0]
         self.images[index] = item[1]
+        self.pose_cov[index] = torch.eye(6, device="cuda")
+        self.pose_unc_px[index] = 0
+        self.pose_unc_valid[index] = False
+        self.pose_unc_num_edges[index] = 0
+        self.pose_unc_num_pixels[index] = 0
+        self.pose_unc_condition[index] = 0
 
         if item[2] is not None:
             self.poses[index] = item[2]
@@ -128,6 +140,12 @@ class DepthVideo:
             self.disps_prior_up[ix+n:self.counter.value+n] = self.disps_prior_up[ix:self.counter.value].clone()
             self.intrinsics[ix+n:self.counter.value+n] = self.intrinsics[ix:self.counter.value].clone()
             self.normals[ix+n:self.counter.value+n] = self.normals[ix:self.counter.value].clone()
+            self.pose_cov[ix+n:self.counter.value+n] = self.pose_cov[ix:self.counter.value].clone()
+            self.pose_unc_px[ix+n:self.counter.value+n] = self.pose_unc_px[ix:self.counter.value].clone()
+            self.pose_unc_valid[ix+n:self.counter.value+n] = self.pose_unc_valid[ix:self.counter.value].clone()
+            self.pose_unc_num_edges[ix+n:self.counter.value+n] = self.pose_unc_num_edges[ix:self.counter.value].clone()
+            self.pose_unc_num_pixels[ix+n:self.counter.value+n] = self.pose_unc_num_pixels[ix:self.counter.value].clone()
+            self.pose_unc_condition[ix+n:self.counter.value+n] = self.pose_unc_condition[ix:self.counter.value].clone()
             self.fmaps[ix+n:self.counter.value+n] = self.fmaps[ix:self.counter.value].clone()
             self.nets[ix+n:self.counter.value+n] = self.nets[ix:self.counter.value].clone()
             self.inps[ix+n:self.counter.value+n] = self.inps[ix:self.counter.value].clone()
