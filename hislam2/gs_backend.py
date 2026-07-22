@@ -457,9 +457,11 @@ class GSBackEnd(mp.Process):
     def _color_refinement_hard(self, iteration_total):
         pose_params=[]; exposure_params=[]
         pose_lr=self.config['opt_params']['pose_lr']*self.scheduler_cfg.get('pose_lr_scale',.25)
+        trans_lr=pose_lr*self.scheduler_cfg.get('translation_lr_scale',1.)
+        rot_lr=pose_lr*self.scheduler_cfg.get('rotation_lr_scale',1.)
         for v in self.viewpoints.values():
             v.pose_delta_accum.zero_()
-            pose_params += [{'params':[v.cam_rot_delta],'lr':pose_lr}, {'params':[v.cam_trans_delta],'lr':pose_lr}]
+            pose_params += [{'params':[v.cam_rot_delta],'lr':rot_lr}, {'params':[v.cam_trans_delta],'lr':trans_lr}]
             if self.config['Training'].get('compensate_exposure',False):
                 exposure_params += [{'params':[v.exposure_a],'lr':self.config['opt_params'].get('exposure_lr',.001)}, {'params':[v.exposure_b],'lr':self.config['opt_params'].get('exposure_lr',.001)}]
         self.pose_optimizer=torch.optim.Adam(pose_params)
@@ -474,6 +476,11 @@ class GSBackEnd(mp.Process):
         lr=0.; ids=list(self.viewpoints)
         pose_budget=int(self.scheduler_cfg.get('pose_refinement_iterations', iteration_total))
         pose_start=int(self.scheduler_cfg.get('pose_refinement_start', 1))
+        fine_start=int(self.scheduler_cfg.get('pose_fine_start', iteration_total+1))
+        fine_scale=float(self.scheduler_cfg.get('pose_fine_scale',1.))
+        gating_mode=self.scheduler_cfg.get('pose_gating_mode','gradient')
+        gate_low=float(self.scheduler_cfg.get('pose_gate_low',0.))
+        gate_high=float(self.scheduler_cfg.get('pose_gate_high',1.))
         mode_acc={m:{"count":0,"data_loss_sum":0.,"pose_prior_sum":0.,"weighted_pose_prior_sum":0.,"translation_delta_norm_sum":0.,"rotation_delta_norm_sum":0.} for m in ('map-hard','pose-hard','uniform-joint')}
         for iteration in (pbar:=trange(1,iteration_total+1)):
             self.gaussians.optimizer.zero_grad(set_to_none=True); self.pose_optimizer.zero_grad(set_to_none=True)
@@ -491,13 +498,22 @@ class GSBackEnd(mp.Process):
             # the whole data term also weakens Gaussian refinement.
             loss=data
             pose_enabled=pose_start <= iteration < pose_start + pose_budget
+            step_scale=fine_scale if iteration >= fine_start else 1.
+            if self.scheduler_cfg.get('use_pose_reliability_gating',True):
+                if gating_mode == 'step':
+                    step_scale *= reliability
+                elif gating_mode == 'ternary':
+                    if reliability < gate_low:
+                        pose_enabled=False
+                    elif reliability < gate_high:
+                        step_scale *= reliability
             if mode!='map-hard' and pose_enabled: loss=loss+self.pose_prior_weight*prior
             finite_loss=bool(torch.isfinite(loss).item())
             if finite_loss and mode!='map-hard' and float(prior)>100*max(float(data),1e-12):
                 print(f"[HARD-SCHED-WARN] pose prior is >100x data loss: kf={uid} prior={float(prior):.4g} data={float(data):.4g}")
             if finite_loss:
                 loss.backward()
-                if pose_enabled and mode in ('pose-hard','uniform-joint') and reliability != 1.:
+                if pose_enabled and mode in ('pose-hard','uniform-joint') and gating_mode == 'gradient' and reliability != 1.:
                     if v.cam_trans_delta.grad is not None:
                         v.cam_trans_delta.grad.mul_(reliability)
                     if v.cam_rot_delta.grad is not None:
@@ -512,6 +528,9 @@ class GSBackEnd(mp.Process):
                 if finite_loss and self.exposure_optimizer and mode in ('map-hard','uniform-joint'): self.exposure_optimizer.step()
                 lr=self.gaussians.update_learning_rate(iteration)
                 if pose_step:
+                    if step_scale != 1.:
+                        v.cam_trans_delta.mul_(step_scale)
+                        v.cam_rot_delta.mul_(step_scale)
                     increment=torch.cat([v.cam_trans_delta.detach(),v.cam_rot_delta.detach()]).clone()
                     v.pose_delta_accum.add_(increment)
                     update_pose(v)
@@ -526,7 +545,7 @@ class GSBackEnd(mp.Process):
             if iteration % self.scheduler_cfg.get('log_interval',50)==0:
                 s=self.scheduler.stats[uid]
                 self.scheduler.record_trace(iteration,uid,mode,float(data),float(prior),trans_norm,rot_norm)
-                print(f"[HARD-SCHED] iter={iteration} mode={mode} kf={uid} pose_unc_px={v.pose_unc_px:.4f} reliability={s.pose_reliability:.3f} map_priority={s.map_priority:.3f} pose_priority={s.pose_priority:.3f} data_loss={float(data):.4f} pose_prior={float(prior):.4f} sample_count={s.sample_count}")
+                print(f"[HARD-SCHED] iter={iteration} mode={mode} kf={uid} pose_unc_px={v.pose_unc_px:.4f} reliability={s.pose_reliability:.3f} step_scale={step_scale:.3f} pose_enabled={pose_enabled} map_priority={s.map_priority:.3f} pose_priority={s.pose_priority:.3f} data_loss={float(data):.4f} pose_prior={float(prior):.4f} sample_count={s.sample_count}")
             pbar.set_description(f"Global GS Refinement {mode} lr {lr:.3E} loss {float(loss):.3f}")
         after_metrics=self._collect_refinement_metrics(update_stats=False) if diagnostics else {}
         pose_deltas={int(v.uid):{"translation_delta_norm":float(v.pose_delta_accum[:3].norm()),"rotation_delta_norm":float(v.pose_delta_accum[3:].norm())} for v in self.viewpoints.values()}
