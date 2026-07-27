@@ -171,6 +171,10 @@ class FactorGraph:
             self.video.pose_unc_num_edges[ix] = self.video.pose_unc_num_edges[ix+1]
             self.video.pose_unc_num_pixels[ix] = self.video.pose_unc_num_pixels[ix+1]
             self.video.pose_unc_condition[ix] = self.video.pose_unc_condition[ix+1]
+            for field in ("depth_cov", "flow_conf", "mono_conf", "mono_alpha_map",
+                          "map_disps", "map_normals", "map_conf", "map_valid",
+                          "map_feedback_version"):
+                getattr(self.video, field)[ix] = getattr(self.video, field)[ix+1]
             self.video.nets[ix] = self.video.nets[ix+1]
             self.video.inps[ix] = self.video.inps[ix+1]
             self.video.fmaps[ix] = self.video.fmaps[ix+1]

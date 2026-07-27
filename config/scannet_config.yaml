@@ -26,6 +26,40 @@ Tracking:
     active: True
     pgba_thresh: 22.0     # add loop closure edges within this distance (larger is more edges)')
 
+  uncertainty:
+    active: false
+    adaptive_jdsa:
+      active: false
+      cov_q_low: 0.10
+      cov_q_high: 0.90
+      cov_eps: 1.0e-6
+      mono_residual_tau: 0.15
+      mono_conf_floor: 0.05
+      flow_conf_floor: 0.25
+      alpha_min_scale: 0.25
+      alpha_uncertainty_gain: 2.0
+      alpha_max_scale: 3.0
+      alpha_abs_max: 0.05
+      cov_abs_max: 1.0e4
+    map_feedback:
+      active: false
+      start_after_kf: 15
+      min_kf_age: 2
+      max_feedback_frames: 2
+      min_gaussian_opacity: 0.20
+      min_touched: 1
+      support_saturation: 5
+      rgb_tau: 0.10
+      normal_cos_min: 0.60
+      confidence_min: 0.15
+      max_relative_depth_error: 0.35
+      map_alpha_ratio_to_mono: 0.50
+      map_alpha_abs_max: 0.02
+      map_residual_tau: 0.15
+      lowres_conf_min: 0.10
+      debug_every: 20
+      save_debug_maps: true
+
 Training:
   init_itr_num: 1050
   init_gaussian_update: 100
@@ -56,3 +90,8 @@ opt_params:
   percent_dense: 0.01
   lambda_dssim: 0.2
   densify_grad_threshold: 0.0002
+
+Diagnostics:
+  active: true
+  log_every: 1
+  save_csv: true

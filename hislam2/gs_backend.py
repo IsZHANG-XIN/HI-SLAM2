@@ -20,6 +20,8 @@ from gaussian.utils.camera_utils import Camera
 from gaussian.utils.hard_keyframe_scheduler import HardKeyframeScheduler
 from gaussian.utils.eval_utils import eval_rendering, eval_rendering_kf
 from gaussian.gui import gui_utils, slam_gui
+from gaussian.utils.map_feedback_renderer import render_tracking_feedback as _render_tracking_feedback
+from util.uncertainty_logger import UncertaintyLogger
 
 class GSBackEnd(mp.Process):
     def __init__(self, config, save_dir, use_gui=False):
@@ -39,6 +41,14 @@ class GSBackEnd(mp.Process):
         self.scheduler_active = self.scheduler_cfg.get("active", False)
         self.scheduler = HardKeyframeScheduler(self.scheduler_cfg, self.scheduler_active)
         self.pose_prior_weight = config.get("opt_params", {}).get("pose_prior_weight", 1e-3)
+        self.uncertainty_cfg = config.get("Tracking", {}).get("uncertainty", {})
+        self.map_feedback_cfg = self.uncertainty_cfg.get("map_feedback", {}) if self.uncertainty_cfg.get("active", False) else {}
+        self.map_feedback_active = bool(self.map_feedback_cfg.get("active", False))
+        self.uncertainty_logger = UncertaintyLogger(save_dir, config)
+        self.feedback_version = 0
+        self.feedback_counter = 0
+        self._feedback_shape_printed = False
+        self._feedback_fallback_warned = False
 
         self.gaussians = GaussianModel(sh_degree=0, config=self.config)
         self.gaussians.init_lr(6.0)
@@ -77,6 +87,10 @@ class GSBackEnd(mp.Process):
         self.lambda_dnormal = self.config["Training"]["lambda_dnormal"]
 
 
+    @torch.no_grad()
+    def render_tracking_feedback(self, frame_indices, config):
+        return _render_tracking_feedback(self, frame_indices, config)
+
     def process_track_data(self, packet):
         if not hasattr(self, "projection_matrix"):
             H, W = packet["images"].shape[-2:]
@@ -114,6 +128,9 @@ class GSBackEnd(mp.Process):
             viewpoint.pose_unc_num_edges = int(packet.get("pose_unc_num_edges", torch.zeros(len(packet['viz_idx'])))[i])
             viewpoint.pose_unc_num_pixels = int(packet.get("pose_unc_num_pixels", torch.zeros(len(packet['viz_idx'])))[i])
             viewpoint.pose_unc_condition = float(packet.get("pose_unc_condition", torch.zeros(len(packet['viz_idx'])))[i])
+            viewpoint.depth_cov_low = packet.get("depth_cov", torch.ones_like(packet["depths"]))[i].to(viewpoint.device)
+            viewpoint.mono_conf_low = packet.get("mono_conf", torch.ones_like(packet["depths"]))[i].to(viewpoint.device)
+            viewpoint.mono_alpha_low = packet.get("mono_alpha_map", torch.zeros_like(packet["depths"]))[i].to(viewpoint.device)
             self.scheduler.register_keyframe(idx)
             if idx not in self.current_window:
                 self.current_window = [idx] + self.current_window[:-1] if len(self.current_window) > 10 else [idx] + self.current_window
@@ -144,6 +161,16 @@ class GSBackEnd(mp.Process):
                     kf_window=current_window_dict,
                     gtcolor=viewpoint.original_image,
                     gtdepth=viewpoint.depth.numpy()))
+
+        if not self.map_feedback_active:
+            return None
+        try:
+            self.feedback_version += 1
+            pairs = [(int(packet["viz_idx"][i]), int(packet["tstamp"][i])) for i in range(len(packet["viz_idx"]))]
+            return self.render_tracking_feedback(pairs, self.map_feedback_cfg)
+        except Exception as exc:
+            print(f"[MapFeedback] warning={exc}; feedback skipped")
+            return None
 
     def finalize(self):
         self.color_refinement(iteration_total=self.gaussians.max_steps)
