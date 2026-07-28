@@ -14,7 +14,7 @@ import math
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 from gaussian.scene.gaussian_model import GaussianModel
 
-def render(viewpoint_camera, pc : GaussianModel, bg_color : torch.Tensor, scaling_modifier = 1.0):
+def render(viewpoint_camera, pc : GaussianModel, bg_color : torch.Tensor, scaling_modifier = 1.0, gaussian_mask=None):
     """
     Render the scene.
 
@@ -24,7 +24,14 @@ def render(viewpoint_camera, pc : GaussianModel, bg_color : torch.Tensor, scalin
     # Set up rasterization configuration
     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
     tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
-    screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
+    if gaussian_mask is not None:
+        gaussian_mask = torch.as_tensor(gaussian_mask, device=pc.get_xyz.device, dtype=torch.bool).flatten()
+        if gaussian_mask.numel() != pc.get_xyz.shape[0]:
+            raise ValueError("gaussian_mask length must match Gaussian count")
+        if not bool(gaussian_mask.any()):
+            return None
+    screenspace_source = pc.get_xyz if gaussian_mask is None else pc.get_xyz[gaussian_mask]
+    screenspace_points = torch.zeros_like(screenspace_source, dtype=screenspace_source.dtype, requires_grad=True, device="cuda") + 0
     try:
         screenspace_points.retain_grad()
     except:
@@ -46,19 +53,19 @@ def render(viewpoint_camera, pc : GaussianModel, bg_color : torch.Tensor, scalin
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 
-    means3D = pc.get_xyz
+    means3D = pc.get_xyz if gaussian_mask is None else pc.get_xyz[gaussian_mask]
     means2D = screenspace_points
 
     # If precomputed 3d covariance is provided, use it. If not, then it will be computed from
     # scaling / rotation by the rasterizer.
     cov3D_precomp = None
-    scales = pc.get_scaling
-    opacity = pc.get_opacity
-    rotations = pc.get_rotation
+    scales = pc.get_scaling if gaussian_mask is None else pc.get_scaling[gaussian_mask]
+    opacity = pc.get_opacity if gaussian_mask is None else pc.get_opacity[gaussian_mask]
+    rotations = pc.get_rotation if gaussian_mask is None else pc.get_rotation[gaussian_mask]
 
     # If precomputed colors are provided, use them. Otherwise, if it is desired to precompute colors
     # from SHs in Python, do it. If not, then SH -> RGB conversion will be done by rasterizer.
-    shs = pc.get_features
+    shs = pc.get_features if gaussian_mask is None else pc.get_features[gaussian_mask]
     colors_precomp = None
 
     rendered_image, radii, rendered_expected_depth, n_touched = rasterizer(

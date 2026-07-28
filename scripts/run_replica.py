@@ -1,5 +1,6 @@
 import os
 import ast
+import argparse
 import numpy as np
 import open3d as o3d
 from collections import defaultdict
@@ -7,9 +8,20 @@ from glob import glob
 from shutil import copyfile
 
 
-out = 'outputs/replica'
+parser = argparse.ArgumentParser()
+parser.add_argument('--output', default='outputs/replica_hard_full')
+parser.add_argument('--sequences', nargs='*', help='optional Replica scene names, e.g. room0 room1')
+parser.add_argument('--config', default='config/replica_config.yaml')
+parser.add_argument('--seed', type=int, default=0)
+args = parser.parse_args()
+out = args.output
 os.makedirs(f'{out}/meshes', exist_ok=True)
 seqs = sorted(glob('data/Replica/ro*')) + sorted(glob('data/Replica/off*'))
+if args.sequences:
+    wanted = set(args.sequences)
+    seqs = [seq for seq in seqs if os.path.basename(seq) in wanted]
+if not seqs:
+    raise ValueError('No matching Replica sequences found')
 metrics = defaultdict(float)
 for seq in seqs:
     name = os.path.basename(seq)
@@ -18,9 +30,11 @@ for seq in seqs:
 
     # run HI-SLAM2
     cmd = f'python demo.py --imagedir {seq}/colors --gtdepthdir {seq}/depths '
-    cmd += f'--config config/replica_config.yaml --calib calib/replica.txt --output {out}/{name} > {out}/{name}/log.txt'
+    cmd += f'--config {args.config} --calib calib/replica.txt --seed {args.seed} --output {out}/{name} > {out}/{name}/log.txt'
     if not os.path.exists(f'{out}/{name}/traj_full.txt'):
-        os.system(cmd)
+        return_code = os.system(cmd)
+        if return_code != 0 or not os.path.exists(f'{out}/{name}/traj_full.txt'):
+            raise RuntimeError(f'HI-SLAM2 failed for {name}; inspect {out}/{name}/log.txt')
 
     # eval ate
     if not os.path.exists(f'{out}/{name}/ape.txt') or len(open(f'{out}/{name}/ape.txt').readlines()) < 10:

@@ -28,6 +28,20 @@ class TrackFrontend:
         self.frontend_radius = config["frontend_radius"]
         self.video.mono_depth_alpha = config["mono_depth_alpha"]
 
+        self.pose_unc_cfg = video.config.get("Tracking", {}).get("pose_uncertainty", {})
+        self.pose_unc_updates = 0
+
+    def _estimate_uncertainty(self):
+        if not (self.pose_unc_cfg.get("active", False) and self.pose_unc_cfg.get("recompute_after_local_ba", True)): return
+        edges=[x for x in (self.graph.ii,self.graph.jj,self.graph.ii_inac,self.graph.jj_inac) if x.numel()]
+        if not edges: return
+        ids=torch.unique(torch.cat(edges)); ids=ids[(ids>=0)&(ids<self.t1)]
+        args={k:self.pose_unc_cfg[k] for k in ("include_inactive","weight_threshold","damping","max_condition_number","pixel_samples","min_valid_pixels","min_edges","edge_chunk_size") if k in self.pose_unc_cfg}
+        self.graph.estimate_pose_uncertainty(ids,**args); self.pose_unc_updates+=1
+        if self.pose_unc_updates % self.pose_unc_cfg.get("log_interval",20)==0:
+            u=self.video.pose_unc_px[:self.t1][self.video.pose_unc_valid[:self.t1]]
+            print(f"[POSE-UNC] valid={len(u)} total={self.t1} median_px={float(u.median()) if len(u) else 0:.4f} max_px={float(u.max()) if len(u) else 0:.4f}")
+
     def __update(self, is_last):
         """ add edges, perform update """
 
@@ -70,6 +84,7 @@ class TrackFrontend:
 
         # update visualization
         self.video.dirty[self.graph.ii.min():self.t1] = True
+        self._estimate_uncertainty()
         return update_idx
 
     def __initialize(self):
@@ -113,6 +128,7 @@ class TrackFrontend:
             self.video.dirty[:self.t1] = True
 
         self.graph.rm_factors(self.graph.ii < self.t1-4, store=True)
+        self._estimate_uncertainty()
         return torch.arange(self.t1-1, device='cuda')
 
     def __call__(self, is_last):

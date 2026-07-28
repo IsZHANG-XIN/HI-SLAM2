@@ -1,0 +1,100 @@
+Dataset:
+  pcd_downsample: 64
+  pcd_downsample_init: 32
+  adaptive_pointsize: true
+  point_size: 0.05
+  scale_multiplier: 2.0
+Tracking:
+  motion_filter:
+    thresh: 2.4
+    skip_blur: false
+  frontend:
+    keyframe_thresh: 4.0
+    frontend_thresh: 16.0
+    frontend_window: 25
+    frontend_radius: 2
+    frontend_nms: 1
+    mono_depth_alpha: 0.001
+  backend:
+    backend_thresh: 22.0
+    backend_radius: 2
+    backend_nms: 3
+    covis_thresh: 0.2
+  pgba:
+    active: false
+    pgba_thresh: 22.0
+  pose_uncertainty:
+    active: true
+    recompute_after_local_ba: true
+    recompute_after_full_ba: true
+    include_inactive: true
+    weight_threshold: 0.1
+    damping: 0.0001
+    max_condition_number: 100000000.0
+    pixel_samples: 512
+    min_valid_pixels: 64
+    min_edges: 1
+    edge_chunk_size: 16
+Training:
+  init_itr_num: 1050
+  init_gaussian_update: 100
+  init_gaussian_reset: 500
+  init_gaussian_th: 0.005
+  init_gaussian_extent: 30
+  gaussian_update_every: 150
+  gaussian_update_offset: 50
+  gaussian_th: 0.7
+  gaussian_extent: 1.0
+  gaussian_reset: 2001
+  size_threshold: 20
+  window_size: 10
+  rgb_boundary_threshold: 0.01
+  lambda_dnormal: 0.1
+  compensate_exposure: false
+  hard_keyframe_scheduler:
+    active: true
+    online_hard_replay: false
+    offline_hard_refinement: true
+    prescan: true
+    ema_beta: 0.9
+    priority_power: 1.5
+    quantile_low: 0.2
+    quantile_high: 0.8
+    map_hard_ratio: 0.0
+    pose_hard_ratio: 0.0
+    uniform_joint_ratio: 1.0
+    rgb_weight: 0.4
+    depth_weight: 0.3
+    normal_weight: 0.15
+    coverage_weight: 0.1
+    stale_weight: 0.05
+    stale_steps: 200
+    reliability_min: 0.5
+    reliability_gamma: 0.5
+    cooldown_steps: 5
+    max_consecutive_samples: 3
+    pose_lr_scale: 0.25
+    pose_refinement_iterations: 500
+    pose_refinement_start: 1501
+    no_improve_patience: 8
+    no_improve_relative_threshold: 0.01
+    stuck_penalty: 0.5
+    use_pose_reliability_gating: true
+    use_pose_prior: false
+    log_interval: 50
+    save_statistics: true
+    save_ablation_metrics: true
+    experiment_name: uniform_pose025_last500
+opt_params:
+  pose_lr: 0.0001
+  position_lr_init: 0.00016
+  position_lr_final: 1.6e-06
+  pose_prior_weight: 0.001
+  position_lr_max_steps: 2000
+  feature_lr: 0.0025
+  opacity_lr: 0.05
+  scaling_lr: 0.001
+  rotation_lr: 0.001
+  percent_dense: 0.01
+  lambda_dssim: 0.2
+  densify_grad_threshold: 0.0002

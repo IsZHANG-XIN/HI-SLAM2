@@ -10,6 +10,7 @@ from track_frontend import TrackFrontend
 from track_backend import TrackBackend
 from util.trajectory_filler import PoseTrajectoryFiller
 from util.utils import load_config
+from util.uncertainty_logger import UncertaintyLogger
 
 from collections import OrderedDict
 from torch.multiprocessing import Process, Queue
@@ -27,6 +28,7 @@ class Hi2:
 
         # store images, depth, poses, intrinsics (shared between processes)
         self.video = DepthVideo(config, args.image_size, args.buffer)
+        self.video.uncertainty_logger = UncertaintyLogger(args.output, config)
 
         # filter incoming frames so that there is enough motion
         self.filterx = MotionFilter(self.net, self.video, config["Tracking"]["motion_filter"])
@@ -78,9 +80,28 @@ class Hi2:
                 'normals':  self.video.normals[viz_idx.cpu()],
                 'depths':   1./self.video.disps_up[viz_idx.cpu()],
                 'intrinsics':   self.video.intrinsics[viz_idx].to(device='cpu') * 8,
+                'pose_cov': self.video.pose_cov[viz_idx].cpu(),
+                'pose_unc_px': self.video.pose_unc_px[viz_idx].cpu(),
+                'pose_unc_valid': self.video.pose_unc_valid[viz_idx].cpu(),
+                'pose_unc_num_edges': self.video.pose_unc_num_edges[viz_idx].cpu(),
+                'pose_unc_num_pixels': self.video.pose_unc_num_pixels[viz_idx].cpu(),
+                'pose_unc_condition': self.video.pose_unc_condition[viz_idx].cpu(),
                 'pose_updates':  dposes.to(device='cpu') if dposes is not None else None,
                 'scale_updates': dscale.to(device='cpu') if dscale is not None else None}
-        self.gs.process_track_data(data)
+        unc_cfg = self.config.get("Tracking", {}).get("uncertainty", {})
+        if unc_cfg.get("active", False):
+            data.update({"depth_cov":self.video.depth_cov[viz_idx].cpu(),
+                         "mono_conf":self.video.mono_conf[viz_idx].cpu(),
+                         "mono_alpha_map":self.video.mono_alpha_map[viz_idx].cpu()})
+        if dposes is not None and unc_cfg.get("map_feedback", {}).get("active", False):
+            self.video.invalidate_map_feedback()
+        feedback = self.gs.process_track_data(data)
+        if feedback is not None:
+            try:
+                self.video.set_map_feedback(feedback["indices"], feedback["map_disps"],
+                    feedback["map_normals"], feedback["map_conf"], feedback["map_valid"], feedback["version"])
+            except Exception as exc:
+                print(f"[MapFeedback] write warning={exc}; feedback ignored")
 
     def track(self, tstamp, image, intrinsics=None, is_last=False):
         """ main thread - update map """
@@ -146,8 +167,9 @@ class Hi2:
 
         # global bundle adjustment
         poses_pre = self.video.poses[:self.video.counter.value].clone()
-        self.backend(4)
-        self.backend(8)
+        unc_cfg=self.config.get("Tracking",{}).get("pose_uncertainty",{})
+        self.backend(4, estimate_uncertainty=False)
+        self.backend(8, estimate_uncertainty=unc_cfg.get("active",False) and unc_cfg.get("recompute_after_full_ba",True))
         del self.backend
         poses_pos = self.video.poses[:self.video.counter.value].clone()
         dposes = SE3(poses_pos).inv() * SE3(poses_pre)

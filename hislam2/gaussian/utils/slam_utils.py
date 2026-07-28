@@ -230,6 +230,16 @@ def get_loss_mapping_rgb(config, image, depth, viewpoint):
     return l1_rgb.mean()
 
 
+def masked_inverse_depth_l1(depth, gt_depth, valid_mask, min_depth=0.01):
+    """Numerically safe equivalent of masked inverse-depth L1.
+
+    Clamping happens before reciprocal so invalid zero/negative rasterized
+    depths cannot create inf*0 -> NaN in either forward or backward.
+    """
+    error = torch.abs(depth.clamp_min(min_depth).reciprocal() - gt_depth.clamp_min(min_depth).reciprocal())
+    return torch.where(valid_mask, error, torch.zeros_like(error)).mean()
+
+
 def get_loss_mapping_rgbd(config, image, depth, viewpoint):
     alpha = config["Training"]["alpha"] if "alpha" in config["Training"] else 0.95
     rgb_boundary_threshold = config["Training"]["rgb_boundary_threshold"]
@@ -241,7 +251,7 @@ def get_loss_mapping_rgbd(config, image, depth, viewpoint):
     depth_pixel_mask = torch.logical_and(gt_depth > 0.01, depth > 0.01).view(*depth.shape)
 
     l1_rgb = torch.abs(image * rgb_pixel_mask - gt_image * rgb_pixel_mask).mean()
-    l1_depth = torch.abs(1./depth * depth_pixel_mask - 1./gt_depth * depth_pixel_mask).mean()
+    l1_depth = masked_inverse_depth_l1(depth, gt_depth, depth_pixel_mask)
     return alpha * l1_rgb + (1 - alpha) * l1_depth * 5
 
 

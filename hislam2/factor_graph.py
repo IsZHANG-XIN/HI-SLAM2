@@ -165,6 +165,16 @@ class FactorGraph:
             self.video.disps_prior_up[ix] = self.video.disps_prior_up[ix+1]
             self.video.intrinsics[ix] = self.video.intrinsics[ix+1]
             self.video.normals[ix] = self.video.normals[ix+1]
+            self.video.pose_cov[ix] = self.video.pose_cov[ix+1]
+            self.video.pose_unc_px[ix] = self.video.pose_unc_px[ix+1]
+            self.video.pose_unc_valid[ix] = self.video.pose_unc_valid[ix+1]
+            self.video.pose_unc_num_edges[ix] = self.video.pose_unc_num_edges[ix+1]
+            self.video.pose_unc_num_pixels[ix] = self.video.pose_unc_num_pixels[ix+1]
+            self.video.pose_unc_condition[ix] = self.video.pose_unc_condition[ix+1]
+            for field in ("depth_cov", "flow_conf", "mono_conf", "mono_alpha_map",
+                          "map_disps", "map_normals", "map_conf", "map_valid",
+                          "map_feedback_version"):
+                getattr(self.video, field)[ix] = getattr(self.video, field)[ix+1]
             self.video.nets[ix] = self.video.nets[ix+1]
             self.video.inps[ix] = self.video.inps[ix+1]
             self.video.fmaps[ix] = self.video.fmaps[ix+1]
@@ -184,6 +194,64 @@ class FactorGraph:
         self.ii[self.ii >= ix] -= 1
         self.jj[self.jj >= ix] -= 1
         self.rm_factors(m, store=False)
+
+    @torch.no_grad()
+    def estimate_pose_uncertainty(self, kf_indices=None, include_inactive=True,
+            weight_threshold=.1, damping=1e-4, max_condition_number=1e8,
+            pixel_samples=512, min_valid_pixels=64, min_edges=1, edge_chunk_size=16):
+        """Estimate endpoint pose covariance; never mutates graph optimization state."""
+        t, device = self.video.counter.value, self.video.poses.device
+        ids = torch.arange(t,device=device) if kf_indices is None else torch.as_tensor(kf_indices,device=device,dtype=torch.long).flatten()
+        ids = torch.unique(ids[(ids>=0)&(ids<t)]); wanted=set(ids.cpu().tolist())
+        acc={i:{'H':torch.zeros(6,6,dtype=torch.float64,device=device),'sse':0.,'wsum':0.,'pixels':0,'edges':0,'J':[]} for i in wanted}
+        sources=[(self.ii,self.jj,self.target,self.weight)]
+        if include_inactive: sources.append((self.ii_inac,self.jj_inac,self.target_inac,self.weight_inac))
+        poses=SE3(self.video.poses[:t][None]); disps=self.video.disps[:t][None]; intr=self.video.intrinsics[:t][None]
+        req=torch.zeros(t,dtype=torch.bool,device=device); req[ids]=True
+        for ii0,jj0,target0,weight0 in sources:
+            if not ii0.numel(): continue
+            keep=(ii0>=0)&(jj0>=0)&(ii0<t)&(jj0<t)
+            keep &= req[ii0.clamp(0,t-1)]|req[jj0.clamp(0,t-1)]
+            selected=torch.nonzero(keep).flatten(); chunk=max(1,int(edge_chunk_size))
+            for start in range(0,len(selected),chunk):
+                sel=selected[start:start+chunk]; ii,jj=ii0[sel],jj0[sel]
+                coords,valid,(Ji,Jj,_)=pops.projective_transform(poses,disps,intr,ii,jj,jacobian=True)
+                residual=target0[:,sel]-coords
+                weights=valid.to(weight0.dtype)*weight0[:,sel]; weights*=weights>weight_threshold
+                for e in range(len(sel)):
+                    for endpoint,jac in ((int(ii[e]),Ji[0,e]),(int(jj[e]),Jj[0,e])):
+                        if endpoint not in acc: continue
+                        w=weights[0,e].reshape(-1,2).double(); J=jac.reshape(-1,2,6).double(); r=residual[0,e].reshape(-1,2).double()
+                        finite_j = torch.isfinite(J).all(dim=-1).all(dim=-1)
+                        finite_r = torch.isfinite(r).all(dim=-1)
+                        good=(w.sum(-1)>0)&finite_j&finite_r; n=int(good.sum())
+                        if not n: continue
+                        w,J,r=w[good],J[good],r[good]; a=acc[endpoint]
+                        a['H']+=torch.einsum('pca,pc,pcb->ab',J,w,J)
+                        a['sse']+=(w*r.square()).sum(); a['wsum']+=w.sum(); a['pixels']+=n; a['edges']+=1
+                        quota=min(n,max(1,int(pixel_samples)//max(1,a['edges'])))
+                        a['J'].append(J[torch.linspace(0,n-1,quota,device=device).long()].float())
+        eye=torch.eye(6,dtype=torch.float64,device=device); result={}
+        for idx in ids.cpu().tolist():
+            a=acc[idx]; ok=a['edges']>=min_edges and a['pixels']>=min_valid_pixels and float(a['wsum'])>0
+            cov,cond,unc=eye.clone(),0.,0.
+            if ok:
+                H=.5*(a['H']+a['H'].T)+damping*eye; vals,vecs=torch.linalg.eigh(H); vmax=vals.max()
+                ok=bool(torch.isfinite(vals).all() and vmax>0)
+                if ok:
+                    floor=torch.maximum(torch.tensor(damping,dtype=torch.float64,device=device),vmax/max_condition_number)
+                    vals=vals.clamp(min=floor); cond=float(vmax/vals.min()); sigma2=a['sse']/a['wsum'].clamp_min(1e-12)
+                    cov=sigma2*((vecs*vals.reciprocal().unsqueeze(0))@vecs.T); cov=.5*(cov+cov.T)
+                    ok=bool(torch.isfinite(sigma2) and torch.isfinite(cov).all())
+                if ok and a['J']:
+                    J=torch.cat(a['J']); J=J if len(J)<=pixel_samples else J[torch.linspace(0,len(J)-1,pixel_samples,device=device).long()]
+                    C=J.double()@cov@J.double().transpose(-1,-2); u=C.diagonal(dim1=-2,dim2=-1).sum(-1).clamp_min(0).sqrt(); u=u[torch.isfinite(u)]
+                    ok=u.numel()>0
+                    if ok: unc=float(u.median())
+            self.video.pose_cov[idx]=cov.float() if ok else eye.float(); self.video.pose_unc_px[idx]=unc if ok else 0
+            self.video.pose_unc_valid[idx]=ok; self.video.pose_unc_num_edges[idx]=a['edges']; self.video.pose_unc_num_pixels[idx]=a['pixels']; self.video.pose_unc_condition[idx]=cond if ok and np.isfinite(cond) else 0
+            result[idx]={'valid':ok,'pose_unc_px':unc,'num_edges':a['edges'],'num_pixels':a['pixels'],'condition_number':cond}
+        return result
 
 
     @torch.cuda.amp.autocast(enabled=True)

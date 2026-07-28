@@ -33,6 +33,25 @@ class DepthVideo:
         self.disps_prior_up = torch.zeros(buffer, ht, wd, device="cpu", dtype=torch.float).share_memory_()
         self.intrinsics = torch.zeros(buffer, 4, device="cuda", dtype=torch.float).share_memory_()
         self.normals = torch.zeros(buffer, 3, ht, wd, device="cpu", dtype=torch.float)
+        self.pose_cov = torch.eye(6, device="cuda").unsqueeze(0).repeat(buffer, 1, 1).share_memory_()
+        self.pose_unc_px = torch.zeros(buffer, device="cuda").share_memory_()
+        self.pose_unc_valid = torch.zeros(buffer, device="cuda", dtype=torch.bool).share_memory_()
+        self.pose_unc_num_edges = torch.zeros(buffer, device="cuda", dtype=torch.int32).share_memory_()
+        self.pose_unc_num_pixels = torch.zeros(buffer, device="cuda", dtype=torch.int32).share_memory_()
+        self.pose_unc_condition = torch.zeros(buffer, device="cuda").share_memory_()
+        low_shape = (buffer, ht//8, wd//8)
+        self.depth_cov = torch.ones(low_shape, device="cuda", dtype=torch.float32).share_memory_()
+        self.flow_conf = torch.zeros(low_shape, device="cuda", dtype=torch.float32).share_memory_()
+        self.mono_conf = torch.ones(low_shape, device="cuda", dtype=torch.float32).share_memory_()
+        self.mono_alpha_map = torch.zeros(low_shape, device="cuda", dtype=torch.float32).share_memory_()
+        self.map_disps = torch.zeros(low_shape, device="cuda", dtype=torch.float32).share_memory_()
+        self.map_normals = torch.zeros(buffer, 3, ht//8, wd//8, device="cuda", dtype=torch.float32).share_memory_()
+        self.map_conf = torch.zeros(low_shape, device="cuda", dtype=torch.float32).share_memory_()
+        self.map_valid = torch.zeros(low_shape, device="cuda", dtype=torch.bool).share_memory_()
+        self.map_feedback_version = torch.full((buffer,), -1, device="cuda", dtype=torch.int64).share_memory_()
+        self.uncertainty_cfg = config.get("Tracking", {}).get("uncertainty", {})
+        self.uncertainty_logger = None
+        self.jdsa_iteration = 0
 
         ### feature attributes ###
         self.fmaps = torch.zeros(buffer, 1, 128, ht//8, wd//8, dtype=torch.half, device="cuda").share_memory_()
@@ -60,6 +79,21 @@ class DepthVideo:
         # self.dirty[index] = True
         self.tstamp[index] = item[0]
         self.images[index] = item[1]
+        self.pose_cov[index] = torch.eye(6, device="cuda")
+        self.pose_unc_px[index] = 0
+        self.pose_unc_valid[index] = False
+        self.pose_unc_num_edges[index] = 0
+        self.pose_unc_num_pixels[index] = 0
+        self.pose_unc_condition[index] = 0
+        self.depth_cov[index] = 1
+        self.flow_conf[index] = 0
+        self.mono_conf[index] = 1
+        self.mono_alpha_map[index] = 0
+        self.map_disps[index] = 0
+        self.map_normals[index] = 0
+        self.map_conf[index] = 0
+        self.map_valid[index] = False
+        self.map_feedback_version[index] = -1
 
         if item[2] is not None:
             self.poses[index] = item[2]
@@ -115,6 +149,40 @@ class DepthVideo:
         with self.get_lock():
             self.__item_setter(self.counter.value, item)
 
+    @torch.no_grad()
+    def set_map_feedback(self, indices, map_disps, map_normals, map_conf, map_valid, version):
+        indices = torch.as_tensor(indices, device="cuda", dtype=torch.long).flatten()
+        if indices.numel() == 0: return
+        expected = (indices.numel(), self.ht//8, self.wd//8)
+        disps = torch.as_tensor(map_disps, device="cuda", dtype=torch.float32).detach()
+        normals = torch.as_tensor(map_normals, device="cuda", dtype=torch.float32).detach()
+        conf = torch.as_tensor(map_conf, device="cuda", dtype=torch.float32).detach()
+        valid = torch.as_tensor(map_valid, device="cuda", dtype=torch.bool).detach()
+        if tuple(disps.shape) != expected or tuple(conf.shape) != expected or tuple(valid.shape) != expected:
+            raise ValueError(f"map feedback shape mismatch: expected {expected}")
+        if tuple(normals.shape) != (indices.numel(), 3, self.ht//8, self.wd//8):
+            raise ValueError("map feedback normal shape mismatch")
+        disps = torch.nan_to_num(disps, nan=0., posinf=0., neginf=0.)
+        normals = torch.nan_to_num(normals, nan=0., posinf=0., neginf=0.)
+        conf = torch.nan_to_num(conf, nan=0., posinf=0., neginf=0.).clamp_(0, 1)
+        valid &= torch.isfinite(disps) & torch.isfinite(conf) & (disps > 0) & (conf > 0)
+        self.map_disps[indices] = torch.where(valid, disps, torch.zeros_like(disps))
+        self.map_normals[indices] = torch.where(valid[:,None], normals, torch.zeros_like(normals))
+        self.map_conf[indices] = torch.where(valid, conf, torch.zeros_like(conf))
+        self.map_valid[indices] = valid
+        self.map_feedback_version[indices] = int(version)
+
+    @torch.no_grad()
+    def invalidate_map_feedback(self, indices=None):
+        indices = torch.arange(self.counter.value, device="cuda") if indices is None else torch.as_tensor(indices, device="cuda", dtype=torch.long).flatten()
+        if indices.numel() == 0: return
+        self.map_valid[indices] = False
+        self.map_conf[indices] = 0
+        self.map_disps[indices] = 0
+        self.map_normals[indices] = 0
+        self.map_feedback_version[indices] = -1
+        print(f"[MapFeedbackInvalidated] frames={indices.numel()}")
+
     def shift(self, ix, n=1):
         with self.get_lock():
             self.tstamp[ix+n:self.counter.value+n] = self.tstamp[ix:self.counter.value].clone()
@@ -128,6 +196,17 @@ class DepthVideo:
             self.disps_prior_up[ix+n:self.counter.value+n] = self.disps_prior_up[ix:self.counter.value].clone()
             self.intrinsics[ix+n:self.counter.value+n] = self.intrinsics[ix:self.counter.value].clone()
             self.normals[ix+n:self.counter.value+n] = self.normals[ix:self.counter.value].clone()
+            self.pose_cov[ix+n:self.counter.value+n] = self.pose_cov[ix:self.counter.value].clone()
+            self.pose_unc_px[ix+n:self.counter.value+n] = self.pose_unc_px[ix:self.counter.value].clone()
+            self.pose_unc_valid[ix+n:self.counter.value+n] = self.pose_unc_valid[ix:self.counter.value].clone()
+            self.pose_unc_num_edges[ix+n:self.counter.value+n] = self.pose_unc_num_edges[ix:self.counter.value].clone()
+            self.pose_unc_num_pixels[ix+n:self.counter.value+n] = self.pose_unc_num_pixels[ix:self.counter.value].clone()
+            self.pose_unc_condition[ix+n:self.counter.value+n] = self.pose_unc_condition[ix:self.counter.value].clone()
+            for field in ("depth_cov", "flow_conf", "mono_conf", "mono_alpha_map",
+                          "map_disps", "map_normals", "map_conf", "map_valid",
+                          "map_feedback_version"):
+                tensor = getattr(self, field)
+                tensor[ix+n:self.counter.value+n] = tensor[ix:self.counter.value].clone()
             self.fmaps[ix+n:self.counter.value+n] = self.fmaps[ix:self.counter.value].clone()
             self.nets[ix+n:self.counter.value+n] = self.nets[ix:self.counter.value].clone()
             self.inps[ix+n:self.counter.value+n] = self.inps[ix:self.counter.value].clone()
@@ -235,9 +314,38 @@ class DepthVideo:
                 poses = lietorch.SE3(self.poses[:t1][None])
                 disps = self.disps[:t1][None]
                 dscales = self.dscales[:t1]
-                disps, dscales, _ = JDSA(target, weight, eta, poses, disps, self.intrinsics[None], self.disps_prior, dscales, ii, jj, self.mono_depth_alpha)
+                unc_active = bool(self.uncertainty_cfg.get("active", False))
+                adaptive_cfg = self.uncertainty_cfg.get("adaptive_jdsa", {}) if unc_active else {}
+                map_cfg = self.uncertainty_cfg.get("map_feedback", {}) if unc_active else {}
+                try:
+                    result = JDSA(target, weight, eta, poses, disps, self.intrinsics[None],
+                        self.disps_prior, dscales, ii, jj, self.mono_depth_alpha,
+                        adaptive_cfg=adaptive_cfg, previous_depth_cov=self.depth_cov,
+                        previous_flow_conf=self.flow_conf, map_disps=self.map_disps,
+                        map_conf=self.map_conf, map_valid=self.map_valid, map_cfg=map_cfg)
+                except Exception as exc:
+                    if adaptive_cfg.get("active", False) or map_cfg.get("active", False):
+                        print(f"[AdaptiveJDSA] warning={exc}; fallback=fixed-alpha")
+                    result = JDSA(target, weight, eta, poses, disps, self.intrinsics[None],
+                        self.disps_prior, dscales, ii, jj, self.mono_depth_alpha)
+                disps, dscales, dzcov, stats, aux = result
                 self.disps[:t1] = disps[0]
                 self.dscales[:t1] = dscales
+                if unc_active:
+                    kx = aux["kx"]
+                    cov_abs_max = float(adaptive_cfg.get("cov_abs_max", 1.0e4))
+                    cov = torch.nan_to_num(dzcov.detach(), nan=cov_abs_max, posinf=cov_abs_max, neginf=0.).clamp_(0, cov_abs_max)
+                    self.depth_cov[kx] = cov.reshape(-1, ht, wd)
+                    self.flow_conf[kx] = aux["flow_conf"].detach()
+                    self.mono_conf[kx] = aux["mono_conf"].detach()
+                    self.mono_alpha_map[kx] = aux["alpha_mono"].detach()
+                    self.jdsa_iteration += 1
+                    if self.uncertainty_logger is not None:
+                        self.uncertainty_logger.log_adaptive(self.jdsa_iteration, int(kx.numel()), stats)
+                    if self.jdsa_iteration % 20 == 0:
+                        print(f"[AdaptiveJDSA] iter={self.jdsa_iteration} cov={stats['depth_cov_mean']:.4g} flow={stats['flow_conf_mean']:.3f} alpha={stats['alpha_mono_mean']:.4g}")
+                        if map_cfg.get("active", False):
+                            print(f"[MapFactor] valid={stats['map_valid_ratio']:.3f} alpha={stats['alpha_map_mean']:.4g}")
 
             self.disps.clamp_(min=0.001)
 

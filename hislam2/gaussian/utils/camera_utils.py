@@ -36,6 +36,12 @@ class Camera(nn.Module):
         self.depth = depth
         self.normal = normal
         self.grad_mask = None
+        self.pose_cov = torch.eye(6, device=device)
+        self.pose_unc_px = 0.0
+        self.pose_unc_valid = False
+        self.pose_unc_num_edges = 0
+        self.pose_unc_num_pixels = 0
+        self.pose_unc_condition = 0.0
 
         self.fx = fx
         self.fy = fy
@@ -52,6 +58,10 @@ class Camera(nn.Module):
         self.cam_trans_delta = nn.Parameter(
             torch.zeros(3, requires_grad=True, device=device)
         )
+        # Pose increments committed since the Full-BA reference. The CUDA
+        # rasterizer uses theta/rho only for backward, not forward.
+        self.pose_delta_accum = torch.zeros(6, device=device)
+
         self.exposure_a = nn.Parameter(
             torch.tensor([0.0], requires_grad=True, device=device)
         )
