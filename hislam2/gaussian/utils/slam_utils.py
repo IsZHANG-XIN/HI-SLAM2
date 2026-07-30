@@ -230,7 +230,9 @@ def get_loss_mapping_rgb(config, image, depth, viewpoint):
     return l1_rgb.mean()
 
 
-def get_loss_mapping_rgbd(config, image, depth, viewpoint):
+def get_loss_mapping_rgbd(
+    config, image, depth, viewpoint, return_components=False
+):
     alpha = config["Training"]["alpha"] if "alpha" in config["Training"] else 0.95
     rgb_boundary_threshold = config["Training"]["rgb_boundary_threshold"]
 
@@ -240,9 +242,21 @@ def get_loss_mapping_rgbd(config, image, depth, viewpoint):
     rgb_pixel_mask = (gt_image.sum(dim=0) > rgb_boundary_threshold).view(*depth.shape)
     depth_pixel_mask = torch.logical_and(gt_depth > 0.01, depth > 0.01).view(*depth.shape)
 
-    l1_rgb = torch.abs(image * rgb_pixel_mask - gt_image * rgb_pixel_mask).mean()
-    l1_depth = torch.abs(1./depth * depth_pixel_mask - 1./gt_depth * depth_pixel_mask).mean()
-    return alpha * l1_rgb + (1 - alpha) * l1_depth * 5
+    l1_rgb = torch.abs(
+        image * rgb_pixel_mask - gt_image * rgb_pixel_mask
+    ).mean()
+    depth_epsilon = float(
+        config["Training"].get("mapping_depth_epsilon", 1e-6)
+    )
+    inv_depth = depth.clamp_min(depth_epsilon).reciprocal()
+    inv_gt_depth = gt_depth.clamp_min(depth_epsilon).reciprocal()
+    l1_depth = (
+        torch.abs(inv_depth - inv_gt_depth) * depth_pixel_mask
+    ).mean()
+    total = alpha * l1_rgb + (1 - alpha) * l1_depth * 5
+    if return_components:
+        return total, l1_rgb, l1_depth
+    return total
 
 
 def get_median_depth(depth, opacity=None, mask=None, return_std=False):

@@ -22,6 +22,71 @@ class Hi2:
         super(Hi2, self).__init__()
         self.load_weights(args.weights)
         self.config = config = load_config(args.config)
+        selection = config["Training"].setdefault(
+            "keyframe_selection", {}
+        )
+        if getattr(args, "disable_keyframe_selection", False):
+            selection["active"] = False
+        score_mode = getattr(args, "gradient_score_mode", None)
+        if score_mode is not None:
+            selection.setdefault(
+                "gradient_probe", {}
+            )["score_mode"] = score_mode
+        mapping_policy = getattr(
+            args, "mapping_keyframe_policy", None
+        )
+        if mapping_policy is not None:
+            selection["active"] = True
+            gradient_probe = selection.setdefault(
+                "gradient_probe", {}
+            )
+            gradient_probe["mapping_keyframe_policy"] = mapping_policy
+            if mapping_policy in {
+                "top1_replace",
+                "top2_replace",
+            }:
+                gradient_probe.update(
+                    {
+                        "apply_auxiliary": False,
+                        "score_mode": "positive_gradient_dot",
+                        "history_keyframe_count": 2,
+                        "probe_iterations": list(range(10)),
+                        "support_threshold": 0.0,
+                        "reliability_threshold": 0.0,
+                        "alignment_threshold": 0.0,
+                    }
+                )
+        redundancy_lambda = getattr(
+            args, "gradient_redundancy_lambda", None
+        )
+        if redundancy_lambda is not None:
+            if redundancy_lambda < 0:
+                raise ValueError(
+                    "--gradient-redundancy-lambda must be non-negative"
+                )
+            selection.setdefault(
+                "gradient_probe", {}
+            )["redundancy_lambda"] = redundancy_lambda
+        utility_probe_only = getattr(
+            args, "utility_probe_only", False
+        )
+        if (
+            getattr(args, "utility_probe", False)
+            or utility_probe_only
+        ):
+            selection["active"] = True
+            validation = selection.setdefault(
+                "one_step_validation", {}
+            )
+            validation["active"] = True
+            if utility_probe_only:
+                gradient_probe = selection.setdefault(
+                    "gradient_probe", {}
+                )
+                gradient_probe["apply_auxiliary"] = False
+                gradient_probe[
+                    "mapping_keyframe_policy"
+                ] = "auxiliary_top1"
         self.args = args
         self.images = {}
 

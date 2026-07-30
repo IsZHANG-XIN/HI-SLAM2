@@ -8,6 +8,7 @@ import re
 import os
 import argparse
 import numpy as np
+import random
 import lietorch
 import resource
 rlimit = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -93,11 +94,38 @@ if __name__ == '__main__':
 
     parser.add_argument("--droidvis", action="store_true")
     parser.add_argument("--gsvis", action="store_true")
+    parser.add_argument("--utility-probe", action="store_true")
+    parser.add_argument("--utility-probe-only", action="store_true")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--gradient-score-mode",
+        choices=("score_GRA", "positive_gradient_dot"),
+        default=None,
+    )
+    parser.add_argument(
+        "--mapping-keyframe-policy",
+        choices=("auxiliary_top1", "top1_replace", "top2_replace"),
+        default=None,
+    )
+    parser.add_argument(
+        "--gradient-redundancy-lambda",
+        type=float,
+        default=None,
+    )
+    parser.add_argument(
+        "--disable-keyframe-selection",
+        action="store_true",
+    )
 
     parser.add_argument("--start", type=int, default=0, help="start frame")
     parser.add_argument("--length", type=int, default=100000, help="number of frames to process")
 
     args = parser.parse_args()
+    os.environ["PYTHONHASHSEED"] = str(args.seed)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
     os.makedirs(args.output, exist_ok=True)
     torch.multiprocessing.set_start_method('spawn')
 
@@ -129,6 +157,12 @@ if __name__ == '__main__':
         if is_last:
             pbar.close()
             break
+
+    if args.utility_probe_only:
+        reader.terminate()
+        reader.join()
+        print("Utility probe complete")
+        sys.exit(0)
 
     reader.join()
 
