@@ -41,6 +41,54 @@ Training:
   window_size: 10
   rgb_boundary_threshold: 0.01
   lambda_dnormal: 0.5
+  keyframe_selection:
+    active: true
+    voxel_candidate_count: 30
+    pixel_stride: 4
+    depth_epsilon: 0.000001
+    log_interval: 10
+    voxel_covisibility:
+      voxel_size: 0.1
+      score: shared
+      num_candidates: 30
+      min_shared_voxels: 1
+      min_gaussian_pixels: 1
+      min_keyframe_gap: 0
+      max_voxels_per_keyframe: 0
+    uncertainty:
+      depth_weight: 0.45
+      normal_weight: 0.30
+      coverage_weight: 0.20
+      rgb_weight: 0.05
+      normalization_percentile: 0.95
+    support:
+      depth_consistency_threshold: 0.12
+      optimal_parallax_deg: 12.0
+      parallax_sigma_deg: 10.0
+      min_parallax_deg: 3.0
+      max_parallax_deg: 45.0
+    gradient_probe:
+      active: true
+      refresh_topk: 8
+      prefilter_topk: 4
+      probe_iterations: [0, 5]
+      probe_param_xyz: true
+      probe_param_scaling: true
+      probe_param_rotation: false
+      probe_param_opacity: false
+      probe_param_color: false
+      support_threshold: 0.05
+      reliability_threshold: 0.05
+      alignment_threshold: 0.05
+      lambda_max: 0.25
+      normal_weight: 0.05
+      gradient_epsilon: 0.00000001
+    one_step_validation:
+      active: false
+      max_states: 20
+      step_size: 0.000001
+      random_seed: 0
+      output_file: one_step_utility_probe.json
   compensate_exposure: true
 
 opt_params:

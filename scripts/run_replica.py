@@ -1,5 +1,6 @@
 import os
 import ast
+import argparse
 import numpy as np
 import open3d as o3d
 from collections import defaultdict
@@ -7,9 +8,69 @@ from glob import glob
 from shutil import copyfile
 
 
-out = 'outputs/replica'
+parser = argparse.ArgumentParser(
+    description="Run and evaluate HI-SLAM2 on all Replica scenes."
+)
+parser.add_argument(
+    "--output",
+    default="outputs/replica",
+    help="Root directory for all Replica outputs.",
+)
+parser.add_argument(
+    "--config",
+    default="config/replica_config.yaml",
+    help="HI-SLAM2 configuration file passed to demo.py.",
+)
+parser.add_argument(
+    "--utility-probe",
+    action="store_true",
+    help="Collect the required one-step gradient-utility validation.",
+)
+parser.add_argument(
+    "--utility-probe-only",
+    action="store_true",
+    help="Collect utility validation without applying auxiliary loss.",
+)
+parser.add_argument("--seed", type=int, default=0)
+parser.add_argument(
+    "--gradient-score-mode",
+    choices=("score_GRA", "positive_gradient_dot"),
+    default=None,
+)
+parser.add_argument(
+    "--mapping-keyframe-policy",
+    choices=("auxiliary_top1", "top1_replace", "top2_replace"),
+    default=None,
+)
+parser.add_argument(
+    "--gradient-redundancy-lambda",
+    type=float,
+    default=None,
+)
+parser.add_argument(
+    "--disable-keyframe-selection",
+    action="store_true",
+)
+parser.add_argument(
+    "--scenes",
+    nargs="+",
+    choices=(
+        "room0", "room1", "room2",
+        "office0", "office1", "office2", "office3", "office4",
+    ),
+    default=None,
+)
+args = parser.parse_args()
+
+out = args.output
 os.makedirs(f'{out}/meshes', exist_ok=True)
 seqs = sorted(glob('data/Replica/ro*')) + sorted(glob('data/Replica/off*'))
+if args.scenes is not None:
+    selected_scenes = set(args.scenes)
+    seqs = [
+        seq for seq in seqs
+        if os.path.basename(seq) in selected_scenes
+    ]
 metrics = defaultdict(float)
 for seq in seqs:
     name = os.path.basename(seq)
@@ -18,9 +79,32 @@ for seq in seqs:
 
     # run HI-SLAM2
     cmd = f'python demo.py --imagedir {seq}/colors --gtdepthdir {seq}/depths '
-    cmd += f'--config config/replica_config.yaml --calib calib/replica.txt --output {out}/{name} > {out}/{name}/log.txt'
+    cmd += f'--config {args.config} --calib calib/replica.txt --output {out}/{name}'
+    cmd += f' --seed {args.seed}'
+    if args.gradient_score_mode is not None:
+        cmd += f' --gradient-score-mode {args.gradient_score_mode}'
+    if args.mapping_keyframe_policy is not None:
+        cmd += (
+            ' --mapping-keyframe-policy '
+            f'{args.mapping_keyframe_policy}'
+        )
+    if args.gradient_redundancy_lambda is not None:
+        cmd += (
+            ' --gradient-redundancy-lambda '
+            f'{args.gradient_redundancy_lambda}'
+        )
+    if args.disable_keyframe_selection:
+        cmd += ' --disable-keyframe-selection'
+    if args.utility_probe:
+        cmd += ' --utility-probe'
+    if args.utility_probe_only:
+        cmd += ' --utility-probe-only'
+    cmd += f' > {out}/{name}/log.txt'
     if not os.path.exists(f'{out}/{name}/traj_full.txt'):
         os.system(cmd)
+
+    if args.utility_probe_only:
+        continue
 
     # eval ate
     if not os.path.exists(f'{out}/{name}/ape.txt') or len(open(f'{out}/{name}/ape.txt').readlines()) < 10:
