@@ -134,6 +134,39 @@ To generate the TSDF mesh from the reconstructed Gaussian map, you can run
 python tsdf_integrate.py --result outputs/room0 --voxel_size 0.01 --weight 2
 ```
 
+## Stage 1A single-frame mapping Oracle
+
+The causal replay recorder lets every mapping selector consume the same HI-SLAM2 tracking result. Run these commands inside the `hislam2` environment. The recorder writes the accepted-KF RGB, normal, pose, mapping depth, raw monocular prior, scale, exact Gaussian birth tensors, event RNG states, and the live mapping audit before termination-time refinement:
+
+```bash
+conda activate hislam2
+python demo.py \
+  --imagedir data/Replica/room0/colors \
+  --gtdepthdir data/Replica/room0/depths \
+  --calib calib/replica.txt \
+  --config config/replica_config.yaml \
+  --output outputs/stage1a/room0_live \
+  --replay-record-dir outputs/stage1a/replay/room0 \
+  --seed 0
+```
+
+Replay the GS backend and measure the equal-budget effect of every current-window and sampled historical frame:
+
+```bash
+python scripts/run_single_frame_oracle.py \
+  --replay-root outputs/stage1a/replay/room0 \
+  --imagedir data/Replica/room0/colors \
+  --gtdepthdir data/Replica/room0/depths \
+  --config config/replica_config.yaml \
+  --output outputs/stage1a/oracle/room0 \
+  --history-count 30 \
+  --heldout-count 32 \
+  --single-frame-iters 5 \
+  --checkpoint-percentages 20 40 60 80
+```
+
+The replay directory contains immutable inputs and parity audits. The Oracle output contains checkpoint snapshots, fixed Sim(3) alignments, held-out frame manifests, `single_frame_gains.csv`, group summaries, and plots. `geometry_gain = e_geo_before - e_geo_after`; positive values mean that the candidate reduced the clipped held-out depth error under the same five-render/five-backward/five-optimizer-step budget. The main comparison is the distribution of current-window versus historical gains, not a single fixed percentage threshold.
+
 ## Run Evaluation
 ### Replica
 Run the following script to automate the evaluation process on all sequences of the Replica dataset. It will evaluate the tracking error, rendering quality, and reconstruction accuracy.

@@ -7,8 +7,14 @@ import csv
 import json
 import math
 import os
+import sys
+import time
 from pathlib import Path
 from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 try:
     from hislam2.mapping_replay import (
@@ -47,13 +53,56 @@ def run_candidate_branch(backend, snapshot: dict[str, Any], candidate_id: int, i
     """Restore one checkpoint and optimize exactly one candidate viewpoint."""
 
     backend.restore_snapshot(snapshot)
+    started = time.perf_counter()
     audit: dict[str, Any] = {}
     result = backend.map_views([int(candidate_id)], int(iters), audit=audit)
     expected = mapping_iteration_budget(1, int(iters))
     observed = {key: int(audit.get(key, result.get(key, 0))) for key in expected}
     if observed != expected:
         raise RuntimeError(f"single-frame budget mismatch: expected {expected}, got {observed}")
-    return {**result, **observed}
+    return {**result, **observed, "update_time_seconds": time.perf_counter() - started}
+
+
+def validate_run_contract(root) -> bool:
+    """Validate the minimum Stage 1A artifact layout and budget columns."""
+
+    import csv
+    import json
+    from pathlib import Path
+
+    root = Path(root)
+    for relative in (
+        "single_frame_gains.csv",
+        "checkpoint_group_summary.csv",
+        "run_manifest.json",
+    ):
+        if not (root / relative).exists():
+            raise ValueError(f"missing Stage 1A artifact: {relative}")
+    for percent in (20, 40, 60, 80):
+        checkpoint_dir = root / "checkpoints" / str(percent)
+        for filename in ("snapshot.pt", "alignment.json", "heldout_frames.json"):
+            if not (checkpoint_dir / filename).exists():
+                raise ValueError(f"missing checkpoint artifact: {percent}/{filename}")
+    for relative in (
+        "plots/gain_by_group.png",
+        "plots/gain_vs_age.png",
+        "plots/gain_vs_window_position.png",
+    ):
+        if not (root / relative).exists():
+            raise ValueError(f"missing Stage 1A plot: {relative}")
+    with (root / "single_frame_gains.csv").open("r", newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    required = {"frame_renders", "backward_passes", "optimizer_steps"}
+    if not rows or not required.issubset(rows[0]):
+        raise ValueError("single_frame_gains.csv has incomplete budget columns")
+    for row in rows:
+        if any(int(row[key]) != 5 for key in required):
+            raise ValueError("Stage 1A candidate does not use the five-step budget")
+    with (root / "run_manifest.json").open("r", encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    if int(manifest.get("candidate_count", len(rows))) != len(rows):
+        raise ValueError("candidate count does not match CSV rows")
+    return True
 
 
 def run_scene(args):
@@ -62,9 +111,7 @@ def run_scene(args):
     import torch
     from scipy.spatial.transform import Rotation
 
-    import sys
-
-    project_root = Path(__file__).resolve().parents[1]
+    project_root = PROJECT_ROOT
     sys.path.insert(0, str(project_root / "hislam2"))
     from gaussian.renderer import render
     from gaussian.utils.camera_utils import Camera
@@ -250,6 +297,7 @@ def run_scene(args):
         for group, candidate_ids in (("current", current_ids), ("historical", historical_ids)):
             for candidate_id in candidate_ids:
                 result = run_candidate_branch(backend, checkpoint["snapshot"], candidate_id, args.single_frame_iters)
+                evaluation_started = time.perf_counter()
                 after = evaluate_backend(heldout, alignment)
                 row = {
                     "scene": reader.manifest.get("scene", Path(args.imagedir).parent.name),
@@ -273,6 +321,8 @@ def run_scene(args):
                     "ssim_after": after["ssim"],
                     "gaussians_before": int(checkpoint["snapshot"]["gaussians"]["parameters"]["xyz"].shape[0]),
                     "gaussians_after": int(backend.gaussians.get_xyz.shape[0]),
+                    "update_time_seconds": result["update_time_seconds"],
+                    "evaluation_time_seconds": time.perf_counter() - evaluation_started,
                     **{key: result[key] for key in ("frame_renders", "backward_passes", "optimizer_steps")},
                 }
                 rows.append(row)
@@ -308,6 +358,65 @@ def run_scene(args):
             writer.writeheader()
             writer.writerows(summary_rows)
 
+    if rows:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        plot_dir = Path(args.output) / "plots"
+        plot_dir.mkdir(parents=True, exist_ok=True)
+        groups = ("current", "historical")
+        colors = {"current": "tab:blue", "historical": "tab:orange"}
+
+        figure, axis = plt.subplots(figsize=(6, 4))
+        axis.boxplot(
+            [[float(row["geometry_gain"]) for row in rows if row["group"] == group] for group in groups],
+            labels=groups,
+            showfliers=False,
+        )
+        axis.axhline(0.0, color="black", linewidth=0.8)
+        axis.set_ylabel("geometry gain (before - after)")
+        axis.set_title("Stage 1A gain distribution")
+        figure.tight_layout()
+        figure.savefig(plot_dir / "gain_by_group.png", dpi=160)
+        plt.close(figure)
+
+        figure, axis = plt.subplots(figsize=(6, 4))
+        for group in groups:
+            selected = [row for row in rows if row["group"] == group]
+            axis.scatter(
+                [int(row["frame_age"]) for row in selected],
+                [float(row["geometry_gain"]) for row in selected],
+                label=group,
+                alpha=0.8,
+                color=colors[group],
+            )
+        axis.axhline(0.0, color="black", linewidth=0.8)
+        axis.set_xlabel("frame age")
+        axis.set_ylabel("geometry gain")
+        axis.set_title("Geometry gain versus frame age")
+        axis.legend()
+        figure.tight_layout()
+        figure.savefig(plot_dir / "gain_vs_age.png", dpi=160)
+        plt.close(figure)
+
+        figure, axis = plt.subplots(figsize=(6, 4))
+        selected = [row for row in rows if row["group"] == "current"]
+        axis.scatter(
+            [int(row["window_position"]) for row in selected],
+            [float(row["geometry_gain"]) for row in selected],
+            color=colors["current"],
+            alpha=0.8,
+        )
+        axis.axhline(0.0, color="black", linewidth=0.8)
+        axis.set_xlabel("current-window position")
+        axis.set_ylabel("geometry gain")
+        axis.set_title("Current-window position versus gain")
+        figure.tight_layout()
+        figure.savefig(plot_dir / "gain_vs_window_position.png", dpi=160)
+        plt.close(figure)
+
     run_manifest = {
         "scene": reader.manifest.get("scene", Path(args.imagedir).parent.name),
         "checkpoints": sorted(checkpoints),
@@ -315,6 +424,12 @@ def run_scene(args):
         "heldout_count": args.heldout_count,
         "single_frame_iters": args.single_frame_iters,
         "candidate_count": len(rows),
+        "replay_root": str(Path(args.replay_root).resolve()),
+        "plots": [
+            "plots/gain_by_group.png",
+            "plots/gain_vs_age.png",
+            "plots/gain_vs_window_position.png",
+        ],
     }
     with (Path(args.output) / "run_manifest.json").open("w", encoding="utf-8") as handle:
         json.dump(run_manifest, handle, indent=2)
