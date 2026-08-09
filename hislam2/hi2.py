@@ -117,6 +117,11 @@ class Hi2:
         self.replay_recorder.mark_online_end(self._last_replay_event)
         self.gs.save_snapshot(os.path.join(self.replay_recorder.root, "online_end_live.pt"))
         self.replay_recorder.close()
+        # terminate() performs a final GS call after online_end.  Detach the
+        # closed recorder so terminate-time keyframe insertions are never
+        # written into the causal replay artifact.
+        self.gs.replay_recorder = None
+        self.replay_recorder = None
         self._replay_recording_active = False
 
     def track(self, tstamp, image, intrinsics=None, is_last=False):
