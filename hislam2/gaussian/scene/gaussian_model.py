@@ -29,6 +29,30 @@ from gaussian.utils.graphics_utils import BasicPointCloud, getWorld2View2
 from gaussian.utils.sh_utils import RGB2SH
 
 
+def _state_to_cpu(value):
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return {key: _state_to_cpu(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_state_to_cpu(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_state_to_cpu(item) for item in value)
+    return value
+
+
+def _state_to_device(value, device):
+    if isinstance(value, torch.Tensor):
+        return value.to(device=device)
+    if isinstance(value, dict):
+        return {key: _state_to_device(item, device) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_state_to_device(item, device) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_state_to_device(item, device) for item in value)
+    return value
+
+
 class GaussianModel:
     def __init__(self, sh_degree: int, config=None):
         self.active_sh_degree = 0
@@ -264,6 +288,94 @@ class GaussianModel:
         self.lr_init = training_args.position_lr_init * self.spatial_lr_scale
         self.lr_final = training_args.position_lr_final * self.spatial_lr_scale
         self.max_steps = training_args.position_lr_max_steps
+
+    def capture_training_state(self):
+        """Capture Gaussian tensors and optimizer state on the CPU."""
+
+        parameter_names = ("xyz", "f_dc", "f_rest", "opacity", "scaling", "rotation")
+        parameters = {
+            "xyz": _state_to_cpu(self._xyz),
+            "f_dc": _state_to_cpu(self._features_dc),
+            "f_rest": _state_to_cpu(self._features_rest),
+            "opacity": _state_to_cpu(self._opacity),
+            "scaling": _state_to_cpu(self._scaling),
+            "rotation": _state_to_cpu(self._rotation),
+        }
+        structural = {
+            name: _state_to_cpu(getattr(self, name))
+            for name in ("max_radii2D", "xyz_gradient_accum", "denom", "unique_kfIDs", "n_obs")
+            if hasattr(self, name)
+        }
+        state = {
+            "parameters": parameters,
+            **structural,
+            "active_sh_degree": int(self.active_sh_degree),
+            "max_sh_degree": int(self.max_sh_degree),
+            "percent_dense": float(getattr(self, "percent_dense", 0.0)),
+            "spatial_lr_scale": float(getattr(self, "spatial_lr_scale", 1.0)),
+            "lr_init": float(getattr(self, "lr_init", 0.0)),
+            "lr_final": float(getattr(self, "lr_final", 0.0)),
+            "max_steps": int(getattr(self, "max_steps", 0)),
+            "isotropic": bool(getattr(self, "isotropic", False)),
+            "optimizer": _state_to_cpu(self.optimizer.state_dict()) if self.optimizer is not None else None,
+            "optimizer_parameter_names": parameter_names,
+        }
+        return state
+
+    def restore_training_state(self, state):
+        """Restore tensors and rebuild Adam references from a captured state."""
+
+        old_parameters = {
+            "xyz": self._xyz,
+            "f_dc": self._features_dc,
+            "f_rest": self._features_rest,
+            "opacity": self._opacity,
+            "scaling": self._scaling,
+            "rotation": self._rotation,
+        }
+        restored = {}
+        for name, key in (
+            ("xyz", "_xyz"),
+            ("f_dc", "_features_dc"),
+            ("f_rest", "_features_rest"),
+            ("opacity", "_opacity"),
+            ("scaling", "_scaling"),
+            ("rotation", "_rotation"),
+        ):
+            parameter = torch.nn.Parameter(
+                state["parameters"][name].to(device=old_parameters[name].device).clone(),
+                requires_grad=True,
+            )
+            setattr(self, key, parameter)
+            restored[name] = parameter
+
+        for name in ("max_radii2D", "xyz_gradient_accum", "denom", "unique_kfIDs", "n_obs"):
+            if name in state:
+                current = getattr(self, name, None)
+                device = current.device if isinstance(current, torch.Tensor) else "cpu"
+                setattr(self, name, state[name].to(device=device).clone())
+
+        self.active_sh_degree = int(state["active_sh_degree"])
+        self.max_sh_degree = int(state["max_sh_degree"])
+        self.percent_dense = float(state["percent_dense"])
+        self.spatial_lr_scale = float(state["spatial_lr_scale"])
+        self.lr_init = float(state["lr_init"])
+        self.lr_final = float(state["lr_final"])
+        self.max_steps = int(state["max_steps"])
+        self.isotropic = bool(state["isotropic"])
+
+        optimizer_state = state.get("optimizer")
+        if optimizer_state is None:
+            self.optimizer = None
+            return
+        groups = []
+        for group in optimizer_state["param_groups"]:
+            group_copy = {key: value for key, value in group.items() if key != "params"}
+            group_copy["params"] = [restored[group["name"]]]
+            groups.append(group_copy)
+        self.optimizer = torch.optim.Adam(groups, lr=0.0, eps=1e-15)
+        device = self._xyz.device
+        self.optimizer.load_state_dict(_state_to_device(optimizer_state, device))
 
     def update_learning_rate(self, iteration):
         """Learning rate scheduling per step"""

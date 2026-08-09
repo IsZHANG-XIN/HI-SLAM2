@@ -1,5 +1,6 @@
 import random
 import time
+import os
 import numpy as np
 import torch
 import torch.multiprocessing as mp
@@ -16,6 +17,19 @@ from gaussian.utils.slam_utils import update_pose, to_se3_vec, get_loss_normal, 
 from gaussian.utils.camera_utils import Camera
 from gaussian.utils.eval_utils import eval_rendering, eval_rendering_kf
 from gaussian.gui import gui_utils, slam_gui
+from mapping_replay import canonical_state_fingerprint, mapping_iteration_budget
+
+
+def _cpu_copy(value):
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return {key: _cpu_copy(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_cpu_copy(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_cpu_copy(item) for item in value)
+    return value
 
 class GSBackEnd(mp.Process):
     def __init__(self, config, save_dir, use_gui=False):
@@ -154,6 +168,92 @@ class GSBackEnd(mp.Process):
             viewpoint, kf_id=frame_idx, init=init, scale=scale, depthmap=depth_map
         )
 
+    @staticmethod
+    def _capture_viewpoint(viewpoint):
+        return {
+            "uid": int(viewpoint.uid),
+            "tstamp": int(round(float(viewpoint.tstamp))),
+            "original_image": _cpu_copy(viewpoint.original_image),
+            "depth": _cpu_copy(viewpoint.depth),
+            "normal": _cpu_copy(viewpoint.normal),
+            "R": _cpu_copy(viewpoint.R),
+            "T": _cpu_copy(viewpoint.T),
+            "cam_rot_delta": _cpu_copy(viewpoint.cam_rot_delta),
+            "cam_trans_delta": _cpu_copy(viewpoint.cam_trans_delta),
+            "exposure_a": _cpu_copy(viewpoint.exposure_a),
+            "exposure_b": _cpu_copy(viewpoint.exposure_b),
+            "fx": float(viewpoint.fx),
+            "fy": float(viewpoint.fy),
+            "cx": float(viewpoint.cx),
+            "cy": float(viewpoint.cy),
+            "FoVx": float(viewpoint.FoVx),
+            "FoVy": float(viewpoint.FoVy),
+            "image_height": int(viewpoint.image_height),
+            "image_width": int(viewpoint.image_width),
+        }
+
+    def _restore_viewpoint(self, state):
+        pose = torch.eye(4, device="cuda")
+        pose[:3, :3] = state["R"].to(device="cuda")
+        pose[:3, 3] = state["T"].to(device="cuda")
+        viewpoint = Camera.init_from_tracking(
+            state["original_image"],
+            state["depth"],
+            state["normal"],
+            pose,
+            state["uid"],
+            self.projection_matrix,
+            self.K,
+            state["tstamp"],
+        )
+        with torch.no_grad():
+            viewpoint.cam_rot_delta.copy_(state["cam_rot_delta"].to(device="cuda"))
+            viewpoint.cam_trans_delta.copy_(state["cam_trans_delta"].to(device="cuda"))
+            viewpoint.exposure_a.copy_(state["exposure_a"].to(device="cuda"))
+            viewpoint.exposure_b.copy_(state["exposure_b"].to(device="cuda"))
+        return viewpoint
+
+    def capture_snapshot(self):
+        """Capture all backend state needed for an isolated Oracle branch."""
+
+        return {
+            "gaussians": self.gaussians.capture_training_state(),
+            "iteration_count": int(self.iteration_count),
+            "current_window": [int(item) for item in self.current_window],
+            "initialized": bool(self.initialized),
+            "K": [float(item) for item in self.K] if hasattr(self, "K") else None,
+            "projection_matrix": _cpu_copy(getattr(self, "projection_matrix", None)),
+            "viewpoints": {
+                int(key): self._capture_viewpoint(viewpoint)
+                for key, viewpoint in self.viewpoints.items()
+            },
+        }
+
+    def restore_snapshot(self, snapshot):
+        """Restore a previously captured backend snapshot."""
+
+        self.gaussians.restore_training_state(snapshot["gaussians"])
+        self.iteration_count = int(snapshot["iteration_count"])
+        self.current_window = [int(item) for item in snapshot["current_window"]]
+        self.initialized = bool(snapshot["initialized"])
+        if snapshot["K"] is not None:
+            self.K = list(snapshot["K"])
+            self.projection_matrix = snapshot["projection_matrix"].to(device="cuda")
+        self.viewpoints = {
+            int(key): self._restore_viewpoint(value)
+            for key, value in snapshot["viewpoints"].items()
+        }
+
+    def snapshot_fingerprint(self):
+        return canonical_state_fingerprint(self.capture_snapshot())
+
+    def save_snapshot(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        torch.save(self.capture_snapshot(), path)
+
+    def load_snapshot(self, path):
+        self.restore_snapshot(torch.load(path, map_location="cpu"))
+
     def reset(self):
         self.iteration_count = 0
         self.current_window = []
@@ -201,18 +301,12 @@ class GSBackEnd(mp.Process):
         Log("Initialized map")
         return render_pkg
 
-    def map(self, current_window, iters, prune=False):
-        if len(current_window) == 0:
-            return
-
-        viewpoint_stack = [self.viewpoints[kf_idx] for kf_idx in current_window]
-        random_viewpoint_stack = []
-
-        current_window_set = set(current_window)
-        for cam_idx, viewpoint in self.viewpoints.items():
-            if cam_idx not in current_window_set:
-                random_viewpoint_stack.append(viewpoint)
-
+    def map_views(self, viewpoint_ids, iters, audit=None):
+        viewpoint_ids = [int(item) for item in viewpoint_ids]
+        if len(viewpoint_ids) == 0 or iters <= 0:
+            return mapping_iteration_budget(len(viewpoint_ids), max(0, iters))
+        viewpoints = [self.viewpoints[kf_idx] for kf_idx in viewpoint_ids]
+        stats = mapping_iteration_budget(len(viewpoints), iters)
         for _ in range(iters):
             self.iteration_count += 1
 
@@ -221,7 +315,6 @@ class GSBackEnd(mp.Process):
             visibility_filter_acm = []
             radii_acm = []
 
-            viewpoints = viewpoint_stack + [random_viewpoint_stack[idx] for idx in torch.randperm(len(random_viewpoint_stack))[:2]]
             for viewpoint in viewpoints:
                 render_pkg = render(viewpoint, self.gaussians, self.background)
                 image, viewspace_point_tensor, visibility_filter, radii, depth, n_touched = (
@@ -271,6 +364,26 @@ class GSBackEnd(mp.Process):
                 self.gaussians.optimizer.step()
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
                 # self.gaussians.update_learning_rate(self.iteration_count)
+
+        if audit is not None:
+            for key, value in stats.items():
+                audit[key] = int(audit.get(key, 0) + value)
+            audit.setdefault("viewpoint_ids", []).extend(viewpoint_ids)
+        return stats
+
+    def map(self, current_window, iters, prune=False):
+        if len(current_window) == 0:
+            return
+
+        random_viewpoint_ids = [
+            cam_idx for cam_idx in self.viewpoints if cam_idx not in set(current_window)
+        ]
+        for _ in range(iters):
+            selected_history = [
+                random_viewpoint_ids[idx]
+                for idx in torch.randperm(len(random_viewpoint_ids))[:2].tolist()
+            ]
+            self.map_views(list(current_window) + selected_history, iters=1)
 
     def color_refinement(self, iteration_total):
         Log("Starting color refinement")

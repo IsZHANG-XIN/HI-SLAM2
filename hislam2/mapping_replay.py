@@ -272,6 +272,20 @@ def select_temporal_bin_centers(values: Sequence[int], count: int) -> list[int]:
     return selected
 
 
+def mapping_iteration_budget(view_count: int, iterations: int) -> dict[str, int]:
+    """Return auditable render/backward/optimizer counts for a mapping batch."""
+
+    if view_count < 0 or iterations < 0:
+        raise ValueError("view_count and iterations must be non-negative")
+    if view_count == 0 or iterations == 0:
+        return {"frame_renders": 0, "backward_passes": 0, "optimizer_steps": 0}
+    return {
+        "frame_renders": int(view_count * iterations),
+        "backward_passes": int(iterations),
+        "optimizer_steps": int(iterations),
+    }
+
+
 def _update_fingerprint(hasher: "hashlib._Hash", value: Any) -> None:
     if value is None:
         hasher.update(b"none;")
@@ -319,5 +333,6 @@ __all__ = [
     "capture_rng_state",
     "restore_rng_state",
     "select_temporal_bin_centers",
+    "mapping_iteration_budget",
     "canonical_state_fingerprint",
 ]
