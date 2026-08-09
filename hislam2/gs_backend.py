@@ -17,7 +17,12 @@ from gaussian.utils.slam_utils import update_pose, to_se3_vec, get_loss_normal, 
 from gaussian.utils.camera_utils import Camera
 from gaussian.utils.eval_utils import eval_rendering, eval_rendering_kf
 from gaussian.gui import gui_utils, slam_gui
-from mapping_replay import canonical_state_fingerprint, mapping_iteration_budget
+from mapping_replay import (
+    canonical_state_fingerprint,
+    capture_rng_state,
+    mapping_iteration_budget,
+    restore_rng_state,
+)
 
 
 def _cpu_copy(value):
@@ -32,7 +37,7 @@ def _cpu_copy(value):
     return value
 
 class GSBackEnd(mp.Process):
-    def __init__(self, config, save_dir, use_gui=False):
+    def __init__(self, config, save_dir, use_gui=False, replay_recorder=None, replay_reader=None):
         super().__init__()
         self.config = config
         
@@ -40,8 +45,11 @@ class GSBackEnd(mp.Process):
         self.viewpoints = {}
         self.current_window = []
         self.initialized = False
+        self.audit_log = []
         self.save_dir = save_dir
         self.use_gui = use_gui
+        self.replay_recorder = replay_recorder
+        self.replay_reader = replay_reader
 
         self.opt_params = munchify(config["opt_params"])
         self.config["Training"]["monocular"] = False
@@ -128,7 +136,14 @@ class GSBackEnd(mp.Process):
                 else:
                     self.viewpoints[idx] = viewpoint
 
-        self.map(self.current_window, iters=10)
+        map_audit = {} if (self.replay_recorder is not None or self.replay_reader is not None) else None
+        self.map(self.current_window, iters=10, audit=map_audit)
+        if map_audit is not None:
+            event_id = packet.get("replay_event_id", packet.get("event_id"))
+            audit_record = {"event_id": event_id, **map_audit}
+            self.audit_log.append(audit_record)
+            if self.replay_recorder is not None and event_id is not None:
+                self.replay_recorder.record_audit(event_id, map_audit)
         # self.map(self.current_window, iters=1, prune=True)
 
         if self.use_gui:
@@ -164,8 +179,40 @@ class GSBackEnd(mp.Process):
         eval_rendering_kf(self.viewpoints, self.gaussians, self.save_dir, self.background, iteration="after_opt")
 
     def add_next_kf(self, frame_idx, viewpoint, init=False, scale=2.0, depth_map=None):
-        self.gaussians.extend_from_pcd_seq(
-            viewpoint, kf_id=frame_idx, init=init, scale=scale, depthmap=depth_map
+        if self.replay_reader is not None:
+            initial = self.replay_reader.load_initialization(frame_idx)
+            initial = {
+                key: value.to(device="cuda") if isinstance(value, torch.Tensor) else value
+                for key, value in initial.items()
+            }
+            self.gaussians.extend_from_pcd(
+                initial["fused_point_cloud"],
+                initial["features"],
+                initial["scales"],
+                initial["rots"],
+                initial["opacities"],
+                kf_id=frame_idx,
+            )
+            return
+
+        fused_point_cloud, features, scales, rots, opacities = self.gaussians.create_pcd_from_image(
+            viewpoint, init, scale=scale, depthmap=depth_map
+        )
+        if self.replay_recorder is not None:
+            self.replay_recorder.record_initialization(
+                frame_idx,
+                {
+                    "fused_point_cloud": fused_point_cloud,
+                    "features": features,
+                    "scales": scales,
+                    "rots": rots,
+                    "opacities": opacities,
+                    "kf_id": int(frame_idx),
+                    "init": bool(init),
+                },
+            )
+        self.gaussians.extend_from_pcd(
+            fused_point_cloud, features, scales, rots, opacities, kf_id=frame_idx
         )
 
     @staticmethod
@@ -223,6 +270,7 @@ class GSBackEnd(mp.Process):
             "initialized": bool(self.initialized),
             "K": [float(item) for item in self.K] if hasattr(self, "K") else None,
             "projection_matrix": _cpu_copy(getattr(self, "projection_matrix", None)),
+            "rng_state": capture_rng_state(),
             "viewpoints": {
                 int(key): self._capture_viewpoint(viewpoint)
                 for key, viewpoint in self.viewpoints.items()
@@ -239,6 +287,7 @@ class GSBackEnd(mp.Process):
         if snapshot["K"] is not None:
             self.K = list(snapshot["K"])
             self.projection_matrix = snapshot["projection_matrix"].to(device="cuda")
+        restore_rng_state(snapshot["rng_state"])
         self.viewpoints = {
             int(key): self._restore_viewpoint(value)
             for key, value in snapshot["viewpoints"].items()
@@ -371,7 +420,7 @@ class GSBackEnd(mp.Process):
             audit.setdefault("viewpoint_ids", []).extend(viewpoint_ids)
         return stats
 
-    def map(self, current_window, iters, prune=False):
+    def map(self, current_window, iters, prune=False, audit=None):
         if len(current_window) == 0:
             return
 
@@ -383,7 +432,20 @@ class GSBackEnd(mp.Process):
                 random_viewpoint_ids[idx]
                 for idx in torch.randperm(len(random_viewpoint_ids))[:2].tolist()
             ]
-            self.map_views(list(current_window) + selected_history, iters=1)
+            selected_ids = list(current_window) + selected_history
+            step_audit = {
+                "current_window": [int(item) for item in current_window],
+                "historical": [int(item) for item in selected_history],
+                "iteration_before": int(self.iteration_count),
+                "gaussians_before": int(self.gaussians.get_xyz.shape[0]),
+            }
+            self.map_views(selected_ids, iters=1, audit=step_audit)
+            step_audit["iteration_after"] = int(self.iteration_count)
+            step_audit["gaussians_after"] = int(self.gaussians.get_xyz.shape[0])
+            if audit is not None:
+                audit.setdefault("steps", []).append(step_audit)
+                for key in ("frame_renders", "backward_passes", "optimizer_steps"):
+                    audit[key] = int(audit.get(key, 0) + step_audit[key])
 
     def color_refinement(self, iteration_total):
         Log("Starting color refinement")

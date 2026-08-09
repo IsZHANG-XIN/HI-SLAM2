@@ -6,6 +6,7 @@ import torch
 import cv2
 import re
 import os
+import random
 import argparse
 import numpy as np
 import lietorch
@@ -85,6 +86,8 @@ if __name__ == '__main__':
     parser.add_argument("--config", type=str, help="path to configuration file")
     parser.add_argument("--output", default='outputs/demo', help="path to save output")
     parser.add_argument("--gtdepthdir", type=str, default=None, help="optional for evaluation, assumes 16-bit depth scaled by 6553.5")
+    parser.add_argument("--replay-record-dir", type=str, default=None, help="optional causal mapping replay output directory")
+    parser.add_argument("--seed", type=int, default=0, help="random seed for reproducible mapping replay")
 
     parser.add_argument("--weights", default=os.path.join(os.path.dirname(__file__), "pretrained_models/droid.pth"))
     parser.add_argument("--buffer", type=int, default=-1, help="number of keyframes to buffer (default: 1/10 of total frames)")
@@ -99,6 +102,11 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
     os.makedirs(args.output, exist_ok=True)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
     torch.multiprocessing.set_start_method('spawn')
 
     hi2 = None
@@ -132,6 +140,7 @@ if __name__ == '__main__':
 
     reader.join()
 
+    hi2.mark_online_end()
     traj = hi2.terminate()
     save_trajectory(hi2, traj, args.imagedir, args.output, start=args.start)
 

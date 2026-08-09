@@ -191,6 +191,21 @@ class ReplayReader:
             raise KeyError(f"missing frame {timestamp}")
         return self._load(path)
 
+    def iter_event_records(self):
+        """Yield compact raw event records without expanding frame tensors."""
+
+        event_count = int(self.manifest.get("event_count", 0))
+        for event_id in range(event_count):
+            path = self.root / "events" / f"event_{event_id:06d}.pt"
+            yield self._load(path)
+
+    def load_audit(self) -> list[dict[str, Any]]:
+        path = self.root / "audit" / "live_mapping_steps.jsonl"
+        if not path.exists():
+            return []
+        with path.open("r", encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
     def iter_events(self):
         event_count = int(self.manifest.get("event_count", 0))
         for event_id in range(event_count):

@@ -15,6 +15,7 @@ from collections import OrderedDict
 from torch.multiprocessing import Process, Queue
 from gs_backend import GSBackEnd
 from pgo_buffer import PGOBuffer
+from mapping_replay import ReplayRecorder, capture_rng_state
 
 
 class Hi2:
@@ -38,7 +39,25 @@ class Hi2:
         self.backend = TrackBackend(self.net, self.video, config["Tracking"]["backend"])
 
         # 3dgs
-        self.gs = GSBackEnd(config, self.args.output, args.gsvis)
+        self.replay_recorder = None
+        self._replay_recording_active = False
+        self._last_replay_event = None
+        replay_dir = getattr(args, "replay_record_dir", None)
+        if replay_dir is not None:
+            manifest = {
+                "scene": os.path.basename(os.path.normpath(args.output)),
+                "config_path": args.config,
+                "image_size": list(args.image_size),
+                "seed": int(getattr(args, "seed", 0)),
+            }
+            self.replay_recorder = ReplayRecorder(replay_dir, manifest)
+            self._replay_recording_active = True
+        self.gs = GSBackEnd(
+            config,
+            self.args.output,
+            args.gsvis,
+            replay_recorder=self.replay_recorder,
+        )
 
         # post processor - fill in poses for non-keyframes
         self.traj_filler = PoseTrajectoryFiller(self.net, self.video)
@@ -71,16 +90,34 @@ class Hi2:
         self.net.to("cuda:0").eval()
 
     def call_gs(self, viz_idx, dposes=None, dscale=None):
+        cpu_viz_idx = viz_idx.to(device="cpu")
         data = {'viz_idx':  viz_idx.to(device='cpu'),
                 'tstamp':   self.video.tstamp[viz_idx].to(device='cpu'),
                 'poses':    self.video.poses[viz_idx].to(device='cpu'),
-                'images':   self.video.images[viz_idx.cpu()],
-                'normals':  self.video.normals[viz_idx.cpu()],
-                'depths':   1./self.video.disps_up[viz_idx.cpu()],
+                'images':   self.video.images[cpu_viz_idx],
+                'normals':  self.video.normals[cpu_viz_idx],
+                'depths':   1./self.video.disps_up[cpu_viz_idx],
+                'mono_depth_priors': self.video.disps_prior_up[cpu_viz_idx],
+                'mono_depth_scales': self.video.dscales[viz_idx].to(device='cpu'),
                 'intrinsics':   self.video.intrinsics[viz_idx].to(device='cpu') * 8,
                 'pose_updates':  dposes.to(device='cpu') if dposes is not None else None,
                 'scale_updates': dscale.to(device='cpu') if dscale is not None else None}
+        if self._replay_recording_active:
+            self._last_replay_event = self.replay_recorder.record_packet(
+                data, rng_state=capture_rng_state()
+            )
+            data["replay_event_id"] = self._last_replay_event
         self.gs.process_track_data(data)
+
+    def mark_online_end(self):
+        """Close the causal replay interval before terminate-time processing."""
+
+        if not self._replay_recording_active:
+            return
+        self.replay_recorder.mark_online_end(self._last_replay_event)
+        self.gs.save_snapshot(os.path.join(self.replay_recorder.root, "online_end_live.pt"))
+        self.replay_recorder.close()
+        self._replay_recording_active = False
 
     def track(self, tstamp, image, intrinsics=None, is_last=False):
         """ main thread - update map """
