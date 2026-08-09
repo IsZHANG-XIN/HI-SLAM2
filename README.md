@@ -167,6 +167,52 @@ python scripts/run_single_frame_oracle.py \
 
 The replay directory contains immutable inputs and parity audits. The Oracle output contains checkpoint snapshots, fixed Sim(3) alignments, held-out frame manifests, `single_frame_gains.csv`, group summaries, and plots. `geometry_gain = e_geo_before - e_geo_after`; positive values mean that the candidate reduced the clipped held-out depth error under the same five-render/five-backward/five-optimizer-step budget. The main comparison is the distribution of current-window versus historical gains, not a single fixed percentage threshold.
 
+### Stage 1B selection replay
+
+Stage 1B reuses the Stage 1A snapshots and single-frame gains to compare frame sets under identical replayed tracking results. The primary run excludes checkpoints whose five mapping steps cross HI-SLAM2's opacity-reset boundary; use `--include-opacity-reset` only for a diagnostic run.
+
+Run fixed-K Top-1/Top-3/Top-5, Random-K, current-only, historical-only, and mixed policies on the normal checkpoints:
+
+```bash
+python scripts/run_selection_experiment.py \
+  --replay-root outputs/stage1a/replay/room0_v2 \
+  --stage1a-root outputs/stage1a/oracle/room0_v2 \
+  --oracle-csv outputs/stage1a/oracle/room0_v2/single_frame_gains.csv \
+  --imagedir data/Replica/room0/colors \
+  --gtdepthdir data/Replica/room0/depths \
+  --config config/replica_config.yaml \
+  --output outputs/stage1b/room0_fixedk \
+  --mode fixed_k \
+  --methods oracle_topk random_k current_only historical_only mixed \
+  --k 1 3 5 \
+  --random-repeats 10 \
+  --optimizer-steps 5 \
+  --checkpoint-percentages 20 40 80 \
+  --exclude-opacity-reset
+```
+
+Run the fixed 65-render budget comparison against the native HI-SLAM2 selector:
+
+```bash
+python scripts/run_selection_experiment.py \
+  --replay-root outputs/stage1a/replay/room0_v2 \
+  --stage1a-root outputs/stage1a/oracle/room0_v2 \
+  --oracle-csv outputs/stage1a/oracle/room0_v2/single_frame_gains.csv \
+  --imagedir data/Replica/room0/colors \
+  --gtdepthdir data/Replica/room0/depths \
+  --config config/replica_config.yaml \
+  --output outputs/stage1b/room0_budget65 \
+  --mode fixed_budget \
+  --methods original current_all oracle_top3 random3 historical_only3 mixed3 \
+  --random-repeats 10 \
+  --optimizer-steps 5 \
+  --total-renders 65 \
+  --checkpoint-percentages 20 40 80 \
+  --exclude-opacity-reset
+```
+
+The fixed-K output is `selection_results.csv` and `selection_method_summary.csv`; the fixed-budget output uses the same files. Every fixed-budget row must contain 65 frame renders, 5 backward passes, and 5 optimizer steps. To inspect the 60% reset-sensitive checkpoint separately, rerun either command with `--checkpoint-percentages 60 --include-opacity-reset` and keep it out of the primary aggregate.
+
 ## Run Evaluation
 ### Replica
 Run the following script to automate the evaluation process on all sequences of the Replica dataset. It will evaluate the tracking error, rendering quality, and reconstruction accuracy.
