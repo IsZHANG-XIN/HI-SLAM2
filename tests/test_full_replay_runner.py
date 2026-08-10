@@ -9,12 +9,106 @@ import torch
 from scripts.run_full_replay import (
     branch_output_name,
     history_mode_for_method,
+    normalize_refinement_budgets,
     online_event_ids,
+    refinement_metric_deltas,
+    _run_refinement_sweep,
     _run_branch,
 )
 
 
 class FullReplayRunnerTests(unittest.TestCase):
+    def test_refinement_budgets_are_sorted_unique_and_nonnegative(self):
+        self.assertEqual(
+            normalize_refinement_budgets([2000, 0, 250, 100, 250]),
+            [0, 100, 250, 2000],
+        )
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            normalize_refinement_budgets([0, -1])
+
+    def test_refinement_sweep_restores_online_snapshot_for_every_budget(self):
+        class GaussianStub:
+            get_xyz = torch.zeros((7, 3))
+
+        class BackendStub:
+            def __init__(self):
+                self.gaussians = GaussianStub()
+                self.state = -1
+                self.restore_calls = 0
+                self.refinement_calls = []
+
+            def restore_snapshot(self, snapshot):
+                self.restore_calls += 1
+                self.state = snapshot["state"]
+
+            def color_refinement(self, iteration_total):
+                self.refinement_calls.append(iteration_total)
+                self.state += iteration_total
+
+        backend = BackendStub()
+        seeded = []
+
+        def evaluate(current_backend, _gtdepthdir, iteration):
+            return {"mean_psnr": float(current_backend.state), "iteration": iteration}
+
+        with patch(
+            "scripts.run_full_replay._seed_everything",
+            side_effect=lambda seed: seeded.append(seed),
+        ), patch("scripts.run_full_replay._evaluate_keyframes", side_effect=evaluate):
+            rows = _run_refinement_sweep(
+                backend,
+                online_snapshot={"state": 10},
+                budgets=[0, 100, 250],
+                refinement_seed=123,
+                gtdepthdir="depths",
+            )
+
+        self.assertEqual(backend.restore_calls, 3)
+        self.assertEqual(backend.refinement_calls, [100, 250])
+        self.assertEqual(seeded, [123, 123, 123])
+        self.assertEqual([row["metrics"]["mean_psnr"] for row in rows], [10.0, 110.0, 260.0])
+        self.assertEqual([row["budget"] for row in rows], [0, 100, 250])
+        self.assertEqual([row["num_gaussians"] for row in rows], [7, 7, 7])
+
+    def test_refinement_metric_deltas_are_method_minus_baseline(self):
+        results = {
+            "baseline": {
+                "refinement_sweep": [
+                    {"budget": 0, "metrics": {"mean_psnr": 30.0, "mean_l1": 0.20}},
+                    {"budget": 100, "metrics": {"mean_psnr": 31.0, "mean_l1": 0.18}},
+                ]
+            },
+            "cover": {
+                "refinement_sweep": [
+                    {"budget": 0, "metrics": {"mean_psnr": 30.2, "mean_l1": 0.19}},
+                    {"budget": 100, "metrics": {"mean_psnr": 31.1, "mean_l1": 0.17}},
+                ]
+            },
+        }
+
+        comparison = refinement_metric_deltas(results)
+
+        self.assertEqual(comparison["budgets"], [0, 100])
+        self.assertEqual(
+            comparison["deltas_vs_baseline"]["cover"]["0"],
+            {"mean_psnr": 0.1999999999999993, "mean_l1": -0.010000000000000009},
+        )
+        self.assertEqual(
+            comparison["deltas_vs_baseline"]["cover"]["100"],
+            {"mean_psnr": 0.10000000000000142, "mean_l1": -0.009999999999999981},
+        )
+
+    def test_refinement_metric_deltas_skip_legacy_non_sweep_results(self):
+        self.assertEqual(
+            refinement_metric_deltas(
+                {
+                    "baseline": {"post_refinement_metrics": {"mean_psnr": 31.0}},
+                    "cover": {"post_refinement_metrics": {"mean_psnr": 31.1}},
+                }
+            ),
+            {},
+        )
+
     def test_online_event_ids_stop_at_manifest_online_end(self):
         manifest = {"event_count": 5, "online_end_event": 2}
         self.assertEqual(online_event_ids(manifest), [0, 1, 2])
