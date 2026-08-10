@@ -4,13 +4,43 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Mapping, Sequence
+import time
+from typing import Any, Mapping, Sequence
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
 from hislam2.rtguide_selector import UncertaintySummary
+
+
+def resolve_history_selection_mode(training: Mapping[str, Any]) -> str:
+    """Resolve the configured selector mode, preserving the RT-GuIDE flag."""
+
+    mode = "rtguide" if bool(training.get("rtguide_selection", False)) else str(
+        training.get("history_selection_mode", "random")
+    ).lower()
+    if mode not in {"random", "rtguide", "cover", "joint"}:
+        raise ValueError(f"unknown history_selection_mode: {mode!r}")
+    if not bool(training.get("cover_marginal", True)) and mode in {"cover", "joint"}:
+        raise ValueError("cover_marginal must be enabled for cover or joint mode")
+    return mode
+
+
+def summarize_history_usage(
+    selected_pairs: Sequence[Sequence[int]], candidate_count: int
+) -> dict[str, int]:
+    """Summarize selected history slots and reuse across a map event."""
+
+    if int(candidate_count) < 0:
+        raise ValueError("candidate_count must be non-negative")
+    selected = [int(frame_id) for pair in selected_pairs for frame_id in pair]
+    unique_count = len(set(selected))
+    return {
+        "selected_slots": len(selected),
+        "unique_history_frames": unique_count,
+        "history_reuse_count": len(selected) - unique_count,
+    }
 
 
 @dataclass
@@ -103,10 +133,12 @@ class CoverageMapState:
         self.joint_valid = None if joint_valid is None else joint_valid.bool().clone()
         self.uncertainty_summary = uncertainty_summary
         self.lambda_low = float(lambda_low)
+        self.scoring_time_seconds = 0.0
 
     def score(
         self, mode: str, exclude: set[int] | None = None
     ) -> list[FrameMarginalScore]:
+        start_time = time.perf_counter()
         if mode not in {"cover", "joint"}:
             raise ValueError(f"unsupported COVER marginal mode: {mode!r}")
         excluded = set() if exclude is None else {int(frame_id) for frame_id in exclude}
@@ -157,6 +189,7 @@ class CoverageMapState:
             )
         score_key = "joint_score" if mode == "joint" else "cover_score"
         scores.sort(key=lambda item: (-getattr(item, score_key), item.frame_id))
+        self.scoring_time_seconds += time.perf_counter() - start_time
         return scores
 
     def update(self, frame_id: int) -> None:

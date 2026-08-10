@@ -11,9 +11,11 @@ from hislam2.cover_selector import (
     build_local_coverage,
     normalize_rtguide_quality,
     project_gaussian_centers,
+    resolve_history_selection_mode,
     select_marginal_history_pair,
+    summarize_history_usage,
 )
-from hislam2.rtguide_selector import summarize_uncertainty
+from hislam2.rtguide_selector import sample_baseline_history, summarize_uncertainty
 
 
 def _camera(R=None, T=None, camera_center=None):
@@ -264,6 +266,57 @@ class RTGuideLoggingTests(unittest.TestCase):
         )
         score = CoverageMapState([candidate], uncertainty_summary=summary).score("cover")[0]
         self.assertEqual(score.rtguide_score, 0.0)
+
+
+class HistoryModeTests(unittest.TestCase):
+    def test_legacy_rtguide_flag_resolves_to_rtguide(self):
+        mode = resolve_history_selection_mode({
+            "history_selection_mode": "random",
+            "rtguide_selection": True,
+        })
+        self.assertEqual(mode, "rtguide")
+
+    def test_unknown_mode_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "history_selection_mode"):
+            resolve_history_selection_mode({"history_selection_mode": "bad"})
+
+    def test_cover_marginal_can_only_be_disabled_for_non_cover_modes(self):
+        self.assertEqual(
+            resolve_history_selection_mode({
+                "history_selection_mode": "random",
+                "cover_marginal": False,
+            }),
+            "random",
+        )
+        self.assertEqual(
+            resolve_history_selection_mode({
+                "history_selection_mode": "rtguide",
+                "cover_marginal": False,
+            }),
+            "rtguide",
+        )
+        for mode in ("cover", "joint"):
+            with self.assertRaisesRegex(ValueError, "cover_marginal"):
+                resolve_history_selection_mode({
+                    "history_selection_mode": mode,
+                    "cover_marginal": False,
+                })
+
+
+class HistoryLoggingTests(unittest.TestCase):
+    def test_reuse_accounting(self):
+        row = summarize_history_usage([[10, 20], [20, 30], [10, 30]], 8)
+        self.assertEqual(row["selected_slots"], 6)
+        self.assertEqual(row["unique_history_frames"], 3)
+        self.assertEqual(row["history_reuse_count"], 3)
+
+    def test_baseline_draws_are_repeatable_for_audit_parity(self):
+        history = [10, 20, 30, 40]
+        torch.manual_seed(123)
+        expected = [sample_baseline_history(history, 2) for _ in range(10)]
+        torch.manual_seed(123)
+        actual = [sample_baseline_history(history, 2) for _ in range(10)]
+        self.assertEqual(actual, expected)
 
 
 if __name__ == "__main__":
