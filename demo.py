@@ -88,6 +88,17 @@ if __name__ == '__main__':
     parser.add_argument("--gtdepthdir", type=str, default=None, help="optional for evaluation, assumes 16-bit depth scaled by 6553.5")
     parser.add_argument("--replay-record-dir", type=str, default=None, help="optional causal mapping replay output directory")
     parser.add_argument("--seed", type=int, default=0, help="random seed for reproducible mapping replay")
+    parser.add_argument(
+        "--history-selection-mode",
+        choices=("random", "rtguide", "cover", "joint"),
+        default=None,
+    )
+    parser.add_argument("--rtguide-selection", action="store_true", default=None,
+                        help="enable RT-GuIDE uncertainty-aware history pool selection")
+    parser.add_argument("--rtguide-shadow-only", action="store_true", default=None,
+                        help="compute RT-GuIDE choices but keep baseline random history frames")
+    parser.add_argument("--rtguide-pool-size", type=int, default=None,
+                        help="number of history frames retained in the RT-GuIDE pool")
 
     parser.add_argument("--weights", default=os.path.join(os.path.dirname(__file__), "pretrained_models/droid.pth"))
     parser.add_argument("--buffer", type=int, default=-1, help="number of keyframes to buffer (default: 1/10 of total frames)")

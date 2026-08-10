@@ -1,8 +1,16 @@
 import types
 import unittest
 from unittest.mock import patch
+from pathlib import Path
+import sys
 
 import torch
+
+HISLAM2_ROOT = Path(__file__).resolve().parents[1] / "hislam2"
+if str(HISLAM2_ROOT) not in sys.path:
+    sys.path.insert(0, str(HISLAM2_ROOT))
+
+from hislam2.hi2 import apply_history_selection_args
 
 from hislam2.cover_selector import (
     CoverageCandidate,
@@ -270,6 +278,30 @@ class RTGuideLoggingTests(unittest.TestCase):
 
 
 class HistoryModeTests(unittest.TestCase):
+    def test_legacy_rtguide_cli_sets_new_mode(self):
+        args = types.SimpleNamespace(
+            history_selection_mode=None,
+            rtguide_selection=True,
+            rtguide_shadow_only=None,
+            rtguide_pool_size=None,
+        )
+        training = {"history_selection_mode": "random"}
+        apply_history_selection_args(training, args)
+        self.assertEqual(training["history_selection_mode"], "rtguide")
+        self.assertTrue(training["rtguide_selection"])
+
+    def test_explicit_cli_mode_overrides_legacy_rtguide_flag(self):
+        args = types.SimpleNamespace(
+            history_selection_mode="cover",
+            rtguide_selection=True,
+            rtguide_shadow_only=None,
+            rtguide_pool_size=None,
+        )
+        training = {"history_selection_mode": "random"}
+        apply_history_selection_args(training, args)
+        self.assertEqual(training["history_selection_mode"], "cover")
+        self.assertFalse(training["rtguide_selection"])
+
     def test_legacy_rtguide_flag_resolves_to_rtguide(self):
         mode = resolve_history_selection_mode({
             "history_selection_mode": "random",

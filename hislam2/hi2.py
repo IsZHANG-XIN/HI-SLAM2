@@ -18,11 +18,30 @@ from pgo_buffer import PGOBuffer
 from mapping_replay import ReplayRecorder, capture_rng_state
 
 
+def apply_history_selection_args(training, args):
+    """Apply history selector CLI compatibility settings to training config."""
+
+    mode = getattr(args, "history_selection_mode", None)
+    if mode is not None:
+        training["history_selection_mode"] = str(mode)
+        training["rtguide_selection"] = str(mode) == "rtguide"
+    elif getattr(args, "rtguide_selection", None) is not None:
+        training["rtguide_selection"] = bool(args.rtguide_selection)
+        if args.rtguide_selection:
+            training["history_selection_mode"] = "rtguide"
+    if getattr(args, "rtguide_shadow_only", None) is not None:
+        training["rtguide_shadow_only"] = bool(args.rtguide_shadow_only)
+    if getattr(args, "rtguide_pool_size", None) is not None:
+        training["rtguide_history_pool_size"] = int(args.rtguide_pool_size)
+
+
 class Hi2:
     def __init__(self, args):
         super(Hi2, self).__init__()
         self.load_weights(args.weights)
         self.config = config = load_config(args.config)
+        training = config.setdefault("Training", {})
+        apply_history_selection_args(training, args)
         self.args = args
         self.images = {}
 

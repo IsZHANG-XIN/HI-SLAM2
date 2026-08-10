@@ -41,6 +41,22 @@ Training:
   rgb_boundary_threshold: 0.01
   lambda_dnormal: 0.1
   compensate_exposure: false
+  # RT-GuIDE-inspired history-only mapping selector. Disabled preserves the
+  # original HI-SLAM2 random-history mapping path.
+  history_selection_mode: random
+  cover_marginal: true
+  rtguide_selection: false
+  rtguide_mode: history_only
+  rtguide_alpha: 0.5
+  rtguide_lambda_low: 1.0
+  rtguide_history_pool_size: 12
+  rtguide_shadow_only: false
+  rtguide_min_valid_gaussians: 32
+  # Retained for compatibility with existing RT-GuIDE workflows.
+  rtguide_start_ratio: 0.0
+  rtguide_total_keyframes: 0
+  rtguide_fixed_top_k: 0
+  rtguide_include_current_window: false
 
 opt_params:
   pose_lr: 0.0001
