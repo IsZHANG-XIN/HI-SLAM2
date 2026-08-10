@@ -6,6 +6,7 @@ import torch
 from hislam2.cover_selector import (
     CoverageCandidate,
     CoverageMapState,
+    FrameMarginalScore,
     FrameProjection,
     build_local_coverage,
     normalize_rtguide_quality,
@@ -52,6 +53,7 @@ class CoverSelectorTests(unittest.TestCase):
         )
         candidate = build_local_coverage(2, [local], [history])[0]
         self.assertEqual(candidate.gaussian_indices.tolist(), [0])
+        self.assertEqual(candidate.all_visible_gaussian_indices.tolist(), [0, 1])
         self.assertEqual(candidate.num_visible, 2)
         self.assertEqual(candidate.num_without_local_reference, 1)
         self.assertTrue(torch.allclose(candidate.rho, torch.ones(1)))
@@ -183,13 +185,17 @@ class CoverMarginalTests(unittest.TestCase):
 
 
 class JointCoverageTests(unittest.TestCase):
-    def test_quality_normalization_clamps_valid_and_ignores_unknown(self):
-        uncertainty = torch.tensor([0.0, 1.0, 2.0, 100.0])
-        valid = torch.tensor([True, True, True, False])
+    def test_quality_normalization_is_exact_and_excludes_nonfinite_valid_values(self):
+        uncertainty = torch.tensor([0.0, 1.0, 2.0, float("nan"), float("inf")])
+        valid = torch.tensor([True, True, True, True, True])
         summary = summarize_uncertainty(uncertainty, valid, alpha=0.5, min_valid=3)
         q_norm, joint_valid = normalize_rtguide_quality(uncertainty, summary)
-        self.assertTrue(torch.equal(joint_valid, valid))
-        self.assertTrue(torch.all((q_norm[joint_valid] >= 0) & (q_norm[joint_valid] <= 1)))
+        self.assertTrue(
+            torch.equal(joint_valid, torch.tensor([True, True, True, False, False]))
+        )
+        self.assertTrue(
+            torch.allclose(q_norm[joint_valid], torch.tensor([0.0, 0.5, 1.0]))
+        )
         self.assertTrue(torch.isnan(q_norm[~joint_valid]).all())
 
     def test_joint_score_is_mean_quality_times_current_novelty(self):
@@ -197,6 +203,67 @@ class JointCoverageTests(unittest.TestCase):
         score = state.score("joint")[0]
         self.assertAlmostEqual(score.joint_score, 0.5, places=6)
         self.assertEqual(score.num_joint_valid, 2)
+
+    def test_joint_score_excludes_nan_and_inf_marked_valid(self):
+        uncertainty = torch.tensor([0.0, 1.0, 2.0, float("nan"), float("inf")])
+        summary = summarize_uncertainty(
+            uncertainty, torch.ones(5, dtype=torch.bool), alpha=0.5, min_valid=3
+        )
+        q_norm, joint_valid = normalize_rtguide_quality(uncertainty, summary)
+        state = CoverageMapState(
+            [_candidate(10, [0, 3, 4], [[1.0, 0.0, 0.0]] * 3)],
+            q_norm=q_norm,
+            joint_valid=joint_valid,
+        )
+        score = state.score("joint")[0]
+        self.assertEqual(score.num_joint_valid, 1)
+        self.assertAlmostEqual(score.joint_score, 0.0, places=6)
+
+    def test_joint_selection_rescores_after_first_update(self):
+        state = _three_candidate_state()
+        state.q_norm = torch.tensor([1.0, 0.75, 0.0, 0.0])
+        state.joint_valid = torch.ones(4, dtype=torch.bool)
+        first = state.score("joint")[0]
+        self.assertEqual(first.frame_id, 10)
+        state.update(first.frame_id)
+        second = state.score("joint", exclude={first.frame_id})[0]
+        self.assertEqual(second.frame_id, 30)
+
+
+class ScoreCompatibilityTests(unittest.TestCase):
+    def test_frame_marginal_score_keeps_task_two_constructor_compatibility(self):
+        score = FrameMarginalScore(
+            frame_id=10,
+            cover_score=1.0,
+            rtguide_score=0.0,
+            joint_score=float("-inf"),
+            mean_novelty=1.0,
+            num_visible=2,
+            num_without_local_reference=1,
+        )
+        self.assertEqual(score.num_joint_valid, 0)
+
+
+class RTGuideLoggingTests(unittest.TestCase):
+    def test_rtguide_score_counts_all_frame_visible_gaussians(self):
+        local = FrameProjection(
+            1, torch.tensor([0]), torch.tensor([[0.0, 0.0, -1.0]]), 3
+        )
+        history = FrameProjection(
+            2,
+            torch.tensor([0, 2]),
+            torch.tensor([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]]),
+            3,
+        )
+        candidate = build_local_coverage(3, [local], [history])[0]
+        summary = summarize_uncertainty(
+            torch.tensor([0.0, 1.0, 3.0]),
+            torch.ones(3, dtype=torch.bool),
+            alpha=0.5,
+            min_valid=3,
+        )
+        score = CoverageMapState([candidate], uncertainty_summary=summary).score("cover")[0]
+        self.assertEqual(score.rtguide_score, 0.0)
 
 
 if __name__ == "__main__":

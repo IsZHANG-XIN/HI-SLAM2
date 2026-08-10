@@ -29,6 +29,7 @@ class CoverageCandidate:
     rho: Tensor
     num_visible: int
     num_without_local_reference: int
+    all_visible_gaussian_indices: Tensor | None = None
 
 
 @dataclass
@@ -40,7 +41,7 @@ class FrameMarginalScore:
     mean_novelty: float
     num_visible: int
     num_without_local_reference: int
-    num_joint_valid: int
+    num_joint_valid: int = 0
 
 
 def normalize_rtguide_quality(
@@ -83,6 +84,11 @@ class CoverageMapState:
                 num_without_local_reference=int(
                     candidate.num_without_local_reference
                 ),
+                all_visible_gaussian_indices=(
+                    None
+                    if candidate.all_visible_gaussian_indices is None
+                    else candidate.all_visible_gaussian_indices.clone()
+                ),
             )
             for candidate in candidates
         ]
@@ -117,7 +123,10 @@ class CoverageMapState:
             rtguide_score = float("-inf")
             if self.uncertainty_summary is not None:
                 summary = self.uncertainty_summary
-                indices = candidate.gaussian_indices.to(summary.high.device)
+                visible_indices = candidate.all_visible_gaussian_indices
+                if visible_indices is None:
+                    visible_indices = candidate.gaussian_indices
+                indices = visible_indices.to(summary.high.device)
                 n_high = int(summary.high[indices].sum().item())
                 n_low = int(summary.low[indices].sum().item())
                 rtguide_score = float(n_high - self.lambda_low * n_low)
@@ -298,6 +307,7 @@ def build_local_coverage(
                 rho=rho,
                 num_visible=num_visible,
                 num_without_local_reference=num_without_reference,
+                all_visible_gaussian_indices=indices,
             )
         )
     return candidates
