@@ -4,9 +4,12 @@ import unittest
 import torch
 
 from hislam2.cover_selector import (
+    CoverageCandidate,
+    CoverageMapState,
     FrameProjection,
     build_local_coverage,
     project_gaussian_centers,
+    select_marginal_history_pair,
 )
 
 
@@ -50,6 +53,76 @@ class CoverSelectorTests(unittest.TestCase):
         self.assertEqual(candidate.num_visible, 2)
         self.assertEqual(candidate.num_without_local_reference, 1)
         self.assertTrue(torch.allclose(candidate.rho, torch.ones(1)))
+
+
+def _candidate(frame_id, indices, directions):
+    directions = torch.tensor(directions, dtype=torch.float32)
+    return CoverageCandidate(
+        frame_id=frame_id,
+        gaussian_indices=torch.tensor(indices, dtype=torch.long),
+        directions=directions,
+        rho=torch.full((len(indices),), -1.0),
+        num_visible=len(indices),
+        num_without_local_reference=0,
+    )
+
+
+def _three_candidate_state():
+    candidates = [
+        _candidate(10, [0], [[1.0, 0.0, 0.0]]),
+        _candidate(
+            20,
+            [0, 1],
+            [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+        ),
+        _candidate(
+            30,
+            [1, 2, 3],
+            [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+        ),
+    ]
+    candidates[1].rho = torch.tensor([-1.0, 1.0])
+    candidates[2].rho = torch.tensor([-1.0, 1.0, 1.0])
+    return CoverageMapState(candidates)
+
+
+def _two_candidate_state():
+    return CoverageMapState(
+        [
+            _candidate(10, [0], [[1.0, 0.0, 0.0]]),
+            _candidate(20, [1], [[-1.0, 0.0, 0.0]]),
+        ]
+    )
+
+
+class CoverMarginalTests(unittest.TestCase):
+    def test_second_frame_is_rescored_after_first_update(self):
+        pair = select_marginal_history_pair(_three_candidate_state(), mode="cover")
+        self.assertEqual([item.frame_id for item in pair], [10, 30])
+
+    def test_updated_coverage_persists_into_next_iteration(self):
+        state = _three_candidate_state()
+        first = select_marginal_history_pair(state, mode="cover")
+        second = select_marginal_history_pair(state, mode="cover")
+        self.assertNotEqual(
+            [item.frame_id for item in first],
+            [item.frame_id for item in second],
+        )
+
+    def test_pair_is_distinct_when_two_candidates_exist(self):
+        pair = select_marginal_history_pair(_two_candidate_state(), mode="cover")
+        self.assertEqual(len(pair), 2)
+        self.assertNotEqual(pair[0].frame_id, pair[1].frame_id)
+
+    def test_state_does_not_depend_on_later_live_xyz_shape(self):
+        state = _three_candidate_state()
+        live_xyz = torch.zeros((4, 3))
+        del live_xyz
+        first = select_marginal_history_pair(state, mode="cover")
+        live_xyz = torch.zeros((1, 3))
+        second = select_marginal_history_pair(state, mode="cover")
+        self.assertEqual(len(first), 2)
+        self.assertEqual(len(second), 2)
 
 
 if __name__ == "__main__":

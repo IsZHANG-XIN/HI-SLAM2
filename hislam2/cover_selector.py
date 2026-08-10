@@ -28,6 +28,120 @@ class CoverageCandidate:
     num_without_local_reference: int
 
 
+@dataclass
+class FrameMarginalScore:
+    frame_id: int
+    cover_score: float
+    rtguide_score: float
+    joint_score: float
+    mean_novelty: float
+    num_visible: int
+    num_without_local_reference: int
+
+
+class CoverageMapState:
+    """Mutable, map-start-only state for greedy COVER selection."""
+
+    def __init__(self, candidates: Sequence[CoverageCandidate]):
+        self.candidates = [
+            CoverageCandidate(
+                frame_id=int(candidate.frame_id),
+                gaussian_indices=candidate.gaussian_indices.clone(),
+                directions=candidate.directions.clone(),
+                rho=candidate.rho.clone(),
+                num_visible=int(candidate.num_visible),
+                num_without_local_reference=int(
+                    candidate.num_without_local_reference
+                ),
+            )
+            for candidate in candidates
+        ]
+        self._candidate_by_id = {candidate.frame_id: candidate for candidate in self.candidates}
+        self.num_gaussians = max(
+            (int(candidate.gaussian_indices.max().item()) + 1
+             for candidate in self.candidates
+             if candidate.gaussian_indices.numel()),
+            default=0,
+        )
+
+    def score(
+        self, mode: str, exclude: set[int] | None = None
+    ) -> list[FrameMarginalScore]:
+        if mode != "cover":
+            raise ValueError(f"unsupported COVER marginal mode: {mode!r}")
+        excluded = set() if exclude is None else {int(frame_id) for frame_id in exclude}
+        scores = []
+        for candidate in self.candidates:
+            if candidate.frame_id in excluded:
+                continue
+            novelty = (1.0 - candidate.rho.clamp(-1.0, 1.0)) * 0.5
+            cover_score = (
+                float(novelty.mean().item())
+                if novelty.numel()
+                else float("-inf")
+            )
+            scores.append(
+                FrameMarginalScore(
+                    frame_id=candidate.frame_id,
+                    cover_score=cover_score,
+                    rtguide_score=float("-inf"),
+                    joint_score=float("-inf"),
+                    mean_novelty=cover_score,
+                    num_visible=candidate.num_visible,
+                    num_without_local_reference=candidate.num_without_local_reference,
+                )
+            )
+        scores.sort(key=lambda item: (-item.cover_score, item.frame_id))
+        return scores
+
+    def update(self, frame_id: int) -> None:
+        try:
+            selected = self._candidate_by_id[int(frame_id)]
+        except KeyError as exc:
+            raise ValueError(f"unknown coverage frame: {frame_id}") from exc
+
+        if selected.gaussian_indices.numel() == 0:
+            return
+        device = selected.gaussian_indices.device
+        selected_visible = torch.zeros(self.num_gaussians, device=device, dtype=torch.bool)
+        selected_directions = torch.zeros(
+            (self.num_gaussians, selected.directions.shape[1]),
+            device=selected.directions.device,
+            dtype=selected.directions.dtype,
+        )
+        selected_visible[selected.gaussian_indices] = True
+        selected_directions[selected.gaussian_indices] = selected.directions
+
+        for candidate in self.candidates:
+            overlap = selected_visible[candidate.gaussian_indices]
+            if not overlap.any():
+                continue
+            indices = candidate.gaussian_indices[overlap]
+            dot = (
+                candidate.directions[overlap] * selected_directions[indices]
+            ).sum(dim=1)
+            candidate.rho[overlap] = torch.maximum(candidate.rho[overlap], dot)
+
+
+def select_marginal_history_pair(
+    state: CoverageMapState, mode: str
+) -> list[FrameMarginalScore]:
+    """Select and commit up to two sequentially rescored history frames."""
+
+    first_scores = state.score(mode)
+    if not first_scores:
+        return []
+    first = first_scores[0]
+    state.update(first.frame_id)
+
+    second_scores = state.score(mode, exclude={first.frame_id})
+    if not second_scores:
+        return [first]
+    second = second_scores[0]
+    state.update(second.frame_id)
+    return [first, second]
+
+
 def project_gaussian_centers(
     xyz: Tensor, viewpoint: object, frame_id: int
 ) -> FrameProjection:
