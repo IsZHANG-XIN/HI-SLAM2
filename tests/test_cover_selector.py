@@ -13,7 +13,7 @@ from hislam2.cover_selector import (
 )
 
 
-def _camera(R=None, T=None):
+def _camera(R=None, T=None, camera_center=None):
     return types.SimpleNamespace(
         R=torch.eye(3) if R is None else R,
         T=torch.zeros(3) if T is None else T,
@@ -23,7 +23,7 @@ def _camera(R=None, T=None):
         cy=5.0,
         image_width=10,
         image_height=10,
-        camera_center=torch.zeros(3),
+        camera_center=torch.zeros(3) if camera_center is None else camera_center,
     )
 
 
@@ -115,14 +115,50 @@ class CoverMarginalTests(unittest.TestCase):
         self.assertNotEqual(pair[0].frame_id, pair[1].frame_id)
 
     def test_state_does_not_depend_on_later_live_xyz_shape(self):
-        state = _three_candidate_state()
-        live_xyz = torch.zeros((4, 3))
-        del live_xyz
+        xyz = torch.tensor([
+            [0.0, 0.0, 2.0],
+            [0.2, 0.0, 2.0],
+            [-0.2, 0.0, 2.0],
+            [0.0, 0.0, 3.0],
+        ])
+        local = project_gaussian_centers(
+            xyz, _camera(camera_center=torch.zeros(3)), frame_id=1
+        )
+        history = [
+            project_gaussian_centers(
+                xyz,
+                _camera(camera_center=torch.tensor([1.0, 0.0, 0.0])),
+                frame_id=10,
+            ),
+            project_gaussian_centers(
+                xyz,
+                _camera(camera_center=torch.tensor([-1.0, 0.0, 0.0])),
+                frame_id=20,
+            ),
+            project_gaussian_centers(
+                xyz,
+                _camera(camera_center=torch.tensor([0.0, 1.0, 0.0])),
+                frame_id=30,
+            ),
+        ]
+        candidates = build_local_coverage(4, [local], history)
+        state = CoverageMapState(candidates)
+        live_xyz = xyz
+        live_xyz = live_xyz[:1].clone()
         first = select_marginal_history_pair(state, mode="cover")
-        live_xyz = torch.zeros((1, 3))
         second = select_marginal_history_pair(state, mode="cover")
         self.assertEqual(len(first), 2)
         self.assertEqual(len(second), 2)
+
+    def test_equal_scores_sort_by_ascending_frame_id(self):
+        state = CoverageMapState(
+            [
+                _candidate(30, [0], [[1.0, 0.0, 0.0]]),
+                _candidate(10, [1], [[1.0, 0.0, 0.0]]),
+            ]
+        )
+        scores = state.score(mode="cover")
+        self.assertEqual([item.frame_id for item in scores], [10, 30])
 
 
 if __name__ == "__main__":
