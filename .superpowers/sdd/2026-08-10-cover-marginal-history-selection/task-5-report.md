@@ -23,3 +23,16 @@
 
 - No tracking, mapping core, or selector definitions were changed.
 - The shared worktree has pre-existing unrelated modifications and untracked files; they remain unstaged and uncommitted.
+
+## Review fix
+
+- Wired `args.rtguide_pool_size` into `training["rtguide_history_pool_size"]` in every strict replay branch.
+- Added a focused `_run_branch` regression that captures effective training configuration for `rtguide`, `cover`, and `joint`, proving the CLI pool size is applied without changing branch modes.
+
+### Fix verification
+
+- `/root/miniconda3/envs/hislam2/bin/python -m unittest tests.test_cover_selector tests.test_full_replay_runner -v` passed (26 tests).
+- `/root/miniconda3/envs/hislam2/bin/python demo.py --help` passed and lists `{random,rtguide,cover,joint}`.
+- `/root/miniconda3/envs/hislam2/bin/python scripts/run_full_replay.py --help` passed and lists `{baseline,rtguide,cover,joint}`.
+- `/root/miniconda3/envs/hislam2/bin/python -m py_compile scripts/run_full_replay.py tests/test_full_replay_runner.py` passed.
+- `git diff --check 40b21f2 -- scripts/run_full_replay.py tests/test_full_replay_runner.py` passed.

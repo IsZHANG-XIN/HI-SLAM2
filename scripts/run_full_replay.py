@@ -165,6 +165,7 @@ def _run_branch(
     training["rtguide_shadow_only"] = False
     training["rtguide_fixed_top_k"] = 0
     training["rtguide_include_current_window"] = False
+    training["rtguide_history_pool_size"] = args.rtguide_pool_size
     training["cover_marginal"] = True
 
     reader = ReplayReader(args.replay_root)
