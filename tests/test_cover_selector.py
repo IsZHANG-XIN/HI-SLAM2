@@ -8,9 +8,11 @@ from hislam2.cover_selector import (
     CoverageMapState,
     FrameProjection,
     build_local_coverage,
+    normalize_rtguide_quality,
     project_gaussian_centers,
     select_marginal_history_pair,
 )
+from hislam2.rtguide_selector import summarize_uncertainty
 
 
 def _camera(R=None, T=None, camera_center=None):
@@ -95,6 +97,25 @@ def _two_candidate_state():
     )
 
 
+def _joint_state(q_norm):
+    candidate = _candidate(
+        10,
+        [0, 1],
+        [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+    )
+    candidate.rho = torch.tensor([-1.0, 1.0])
+    uncertainty = torch.tensor([0.0, 1.0])
+    summary = summarize_uncertainty(
+        uncertainty, torch.tensor([True, True]), alpha=0.5, min_valid=2
+    )
+    return CoverageMapState(
+        [candidate],
+        q_norm=q_norm,
+        joint_valid=torch.tensor([True, True]),
+        uncertainty_summary=summary,
+    )
+
+
 class CoverMarginalTests(unittest.TestCase):
     def test_second_frame_is_rescored_after_first_update(self):
         pair = select_marginal_history_pair(_three_candidate_state(), mode="cover")
@@ -159,6 +180,23 @@ class CoverMarginalTests(unittest.TestCase):
         )
         scores = state.score(mode="cover")
         self.assertEqual([item.frame_id for item in scores], [10, 30])
+
+
+class JointCoverageTests(unittest.TestCase):
+    def test_quality_normalization_clamps_valid_and_ignores_unknown(self):
+        uncertainty = torch.tensor([0.0, 1.0, 2.0, 100.0])
+        valid = torch.tensor([True, True, True, False])
+        summary = summarize_uncertainty(uncertainty, valid, alpha=0.5, min_valid=3)
+        q_norm, joint_valid = normalize_rtguide_quality(uncertainty, summary)
+        self.assertTrue(torch.equal(joint_valid, valid))
+        self.assertTrue(torch.all((q_norm[joint_valid] >= 0) & (q_norm[joint_valid] <= 1)))
+        self.assertTrue(torch.isnan(q_norm[~joint_valid]).all())
+
+    def test_joint_score_is_mean_quality_times_current_novelty(self):
+        state = _joint_state(q_norm=torch.tensor([1.0, 0.0]))
+        score = state.score("joint")[0]
+        self.assertAlmostEqual(score.joint_score, 0.5, places=6)
+        self.assertEqual(score.num_joint_valid, 2)
 
 
 if __name__ == "__main__":

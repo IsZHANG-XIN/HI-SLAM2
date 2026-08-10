@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Mapping, Sequence
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
+
+from hislam2.rtguide_selector import UncertaintySummary
 
 
 @dataclass
@@ -37,12 +40,39 @@ class FrameMarginalScore:
     mean_novelty: float
     num_visible: int
     num_without_local_reference: int
+    num_joint_valid: int
+
+
+def normalize_rtguide_quality(
+    uncertainty: Tensor, summary: UncertaintySummary, eps: float = 1e-12
+) -> tuple[Tensor, Tensor]:
+    """Normalize RT-GuIDE uncertainty for fixed use during one map event."""
+
+    denominator = float(summary.threshold_high - summary.threshold_low)
+    if not math.isfinite(denominator) or denominator <= eps:
+        raise ValueError("invalid RT-GuIDE uncertainty thresholds")
+    joint_valid = summary.effective_valid.clone()
+    q_norm = torch.full_like(uncertainty, float("nan"))
+    q_norm[joint_valid] = torch.clamp(
+        (uncertainty[joint_valid] - summary.threshold_low) / (denominator + eps),
+        0.0,
+        1.0,
+    )
+    return q_norm, joint_valid
 
 
 class CoverageMapState:
     """Mutable, map-start-only state for greedy COVER selection."""
 
-    def __init__(self, candidates: Sequence[CoverageCandidate]):
+    def __init__(
+        self,
+        candidates: Sequence[CoverageCandidate],
+        *,
+        q_norm: Tensor | None = None,
+        joint_valid: Tensor | None = None,
+        uncertainty_summary: UncertaintySummary | None = None,
+        lambda_low: float = 1.0,
+    ):
         self.candidates = [
             CoverageCandidate(
                 frame_id=int(candidate.frame_id),
@@ -63,11 +93,15 @@ class CoverageMapState:
              if candidate.gaussian_indices.numel()),
             default=0,
         )
+        self.q_norm = None if q_norm is None else q_norm.clone()
+        self.joint_valid = None if joint_valid is None else joint_valid.bool().clone()
+        self.uncertainty_summary = uncertainty_summary
+        self.lambda_low = float(lambda_low)
 
     def score(
         self, mode: str, exclude: set[int] | None = None
     ) -> list[FrameMarginalScore]:
-        if mode != "cover":
+        if mode not in {"cover", "joint"}:
             raise ValueError(f"unsupported COVER marginal mode: {mode!r}")
         excluded = set() if exclude is None else {int(frame_id) for frame_id in exclude}
         scores = []
@@ -80,18 +114,40 @@ class CoverageMapState:
                 if novelty.numel()
                 else float("-inf")
             )
+            rtguide_score = float("-inf")
+            if self.uncertainty_summary is not None:
+                summary = self.uncertainty_summary
+                indices = candidate.gaussian_indices.to(summary.high.device)
+                n_high = int(summary.high[indices].sum().item())
+                n_low = int(summary.low[indices].sum().item())
+                rtguide_score = float(n_high - self.lambda_low * n_low)
+
+            joint_score = float("-inf")
+            num_joint_valid = 0
+            if mode == "joint" and self.q_norm is not None and self.joint_valid is not None:
+                indices = candidate.gaussian_indices.to(self.joint_valid.device)
+                candidate_joint_valid = self.joint_valid[indices]
+                num_joint_valid = int(candidate_joint_valid.sum().item())
+                if num_joint_valid:
+                    q_norm = self.q_norm[indices][candidate_joint_valid].to(
+                        device=novelty.device, dtype=novelty.dtype
+                    )
+                    joint_novelty = novelty[candidate_joint_valid.to(novelty.device)]
+                    joint_score = float((q_norm * joint_novelty).mean().item())
             scores.append(
                 FrameMarginalScore(
                     frame_id=candidate.frame_id,
                     cover_score=cover_score,
-                    rtguide_score=float("-inf"),
-                    joint_score=float("-inf"),
+                    rtguide_score=rtguide_score,
+                    joint_score=joint_score,
                     mean_novelty=cover_score,
                     num_visible=candidate.num_visible,
                     num_without_local_reference=candidate.num_without_local_reference,
+                    num_joint_valid=num_joint_valid,
                 )
             )
-        scores.sort(key=lambda item: (-item.cover_score, item.frame_id))
+        score_key = "joint_score" if mode == "joint" else "cover_score"
+        scores.sort(key=lambda item: (-getattr(item, score_key), item.frame_id))
         return scores
 
     def update(self, frame_id: int) -> None:
