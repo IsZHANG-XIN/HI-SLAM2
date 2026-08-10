@@ -1,5 +1,6 @@
 import types
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -310,13 +311,33 @@ class HistoryLoggingTests(unittest.TestCase):
         self.assertEqual(row["unique_history_frames"], 3)
         self.assertEqual(row["history_reuse_count"], 3)
 
-    def test_baseline_draws_are_repeatable_for_audit_parity(self):
+    def test_baseline_draws_match_original_inline_sampler_and_rng_budget(self):
         history = [10, 20, 30, 40]
         torch.manual_seed(123)
-        expected = [sample_baseline_history(history, 2) for _ in range(10)]
+        expected = [
+            [history[index] for index in torch.randperm(len(history))[:2].tolist()]
+            for _ in range(10)
+        ]
+        expected_rng_state = torch.get_rng_state()
         torch.manual_seed(123)
         actual = [sample_baseline_history(history, 2) for _ in range(10)]
         self.assertEqual(actual, expected)
+        self.assertTrue(torch.equal(torch.get_rng_state(), expected_rng_state))
+
+    def test_baseline_sampler_slices_tensor_before_converting_to_list(self):
+        class SliceOnlyPermutation:
+            def __getitem__(self, item):
+                assert isinstance(item, slice)
+                return types.SimpleNamespace(tolist=lambda: [2, 0])
+
+            def tolist(self):
+                raise AssertionError("full permutation must not be converted to Python")
+
+        with patch(
+            "hislam2.rtguide_selector.torch.randperm",
+            return_value=SliceOnlyPermutation(),
+        ):
+            self.assertEqual(sample_baseline_history([10, 20, 30], count=2), [30, 10])
 
 
 if __name__ == "__main__":

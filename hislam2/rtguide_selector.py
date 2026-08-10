@@ -46,8 +46,8 @@ def sample_baseline_history(
     """Sample history exactly as HI-SLAM2's original mapping path does."""
 
     history_ids = [int(item) for item in history_ids]
-    permutation = torch.randperm(len(history_ids)).tolist()
-    selected = [history_ids[index] for index in permutation[: int(count)]]
+    permutation = torch.randperm(len(history_ids))[: int(count)].tolist()
+    selected = [history_ids[index] for index in permutation]
     if allow_replacement and history_ids:
         while len(selected) < int(count):
             index = int(torch.randint(len(history_ids), ()).item())
