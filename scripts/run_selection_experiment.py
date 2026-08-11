@@ -108,6 +108,15 @@ def _parse_numbered_method(method: str, default_k: int):
     return method, default_k
 
 
+def _method_repeat_count(method: str, random_repeats: int) -> int:
+    """Return repeats for policies whose frame set is randomly sampled."""
+
+    method_base, _ = _parse_numbered_method(method, 1)
+    if method_base in {"random", "current", "historical", "mixed"}:
+        return int(random_repeats)
+    return 1
+
+
 def _policy_ids(rows, checkpoint, method, k, seed, current_window, viewpoint_ids):
     if method == "current_all":
         return [int(item) for item in current_window]
@@ -119,7 +128,9 @@ def _policy_ids(rows, checkpoint, method, k, seed, current_window, viewpoint_ids
         "oracle_top": "oracle_topk",
         "random_k": "random_k",
         "random": "random_k",
+        "current": "current_only",
         "current_only": "current_only",
+        "historical": "historical_only",
         "historical_only": "historical_only",
         "mixed": "mixed",
     }
@@ -276,7 +287,7 @@ def run_scene(args):
             else:
                 method_k_values = [method_k]
             for k in method_k_values:
-                repeats = args.random_repeats if method_base.startswith("random") else 1
+                repeats = _method_repeat_count(method, args.random_repeats)
                 for repeat in range(repeats):
                     seed = args.seed + repeat + int(percent) * 1000 + int(k) * 10000
                     if method == "original":
@@ -389,6 +400,9 @@ def run_scene(args):
         "optimizer_steps": args.optimizer_steps,
         "total_renders": args.total_renders,
         "random_repeats": args.random_repeats,
+        "repeatable_methods": [
+            method for method in methods if _method_repeat_count(method, args.random_repeats) > 1
+        ],
         "checkpoint_percentages": args.checkpoint_percentages,
         "skipped_reset_sensitive_checkpoints": skipped_checkpoints,
         "row_count": len(experiments),

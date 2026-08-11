@@ -10,7 +10,11 @@ from hislam2.selection_experiment import (
     round_robin_slots,
     select_policy_frame_ids,
 )
-from scripts.run_selection_experiment import parse_args, run_policy_branch
+from scripts.run_selection_experiment import (
+    _method_repeat_count,
+    parse_args,
+    run_policy_branch,
+)
 
 
 class SelectionUtilityTests(unittest.TestCase):
@@ -41,6 +45,20 @@ class SelectionUtilityTests(unittest.TestCase):
         self.assertEqual(len(mixed), 3)
         self.assertEqual(sum(item in (10, 20) for item in mixed), 1)
         self.assertEqual(sum(item in (30, 40) for item in mixed), 2)
+
+    def test_random_group_policies_use_expected_groups(self):
+        current = select_policy_frame_ids(self.rows, 20, "current3", 1, seed=0)
+        historical = select_policy_frame_ids(self.rows, 20, "historical3", 1, seed=0)
+        self.assertIn(current[0], (10, 20))
+        self.assertIn(historical[0], (30, 40))
+
+    def test_repeat_count_covers_random_group_policies(self):
+        self.assertEqual(_method_repeat_count("random3", 10), 10)
+        self.assertEqual(_method_repeat_count("current3", 10), 10)
+        self.assertEqual(_method_repeat_count("historical3", 10), 10)
+        self.assertEqual(_method_repeat_count("mixed3", 10), 10)
+        self.assertEqual(_method_repeat_count("oracle_top3", 10), 1)
+        self.assertEqual(_method_repeat_count("current_all", 10), 1)
 
     def test_round_robin_slots_and_budget_are_exact(self):
         self.assertEqual(round_robin_slots([10, 20, 30], 8), [10, 20, 30, 10, 20, 30, 10, 20])

@@ -67,6 +67,14 @@ class GaussianModel:
         self.max_radii2D = torch.empty(0, device="cuda")
         self.xyz_gradient_accum = torch.empty(0, device="cuda")
 
+        # RT-GuIDE-style uncertainty state.  Values are indexed exactly like
+        # _xyz; newly appended Gaussians stay unknown until an optimizer step
+        # with a valid xyz gradient has been observed.
+        self.gaussian_uncertainty = torch.empty(0, device="cuda")
+        self.uncertainty_valid = torch.empty(0, dtype=torch.bool, device="cuda")
+        self.uncertainty_delta_sum = torch.empty(0, device="cuda")
+        self.uncertainty_delta_count = torch.empty(0, device="cuda")
+
         self.unique_kfIDs = torch.empty(0).int()
         self.n_obs = torch.empty(0).int()
 
@@ -116,6 +124,56 @@ class GaussianModel:
     @property
     def get_opacity(self):
         return self.opacity_activation(self._opacity)
+
+    def _ensure_uncertainty_state(self):
+        """Keep persistent and per-map uncertainty arrays aligned with xyz."""
+
+        count = self._xyz.shape[0]
+        device = self._xyz.device
+        if getattr(self, "gaussian_uncertainty", None) is None or self.gaussian_uncertainty.shape != (count,):
+            self.gaussian_uncertainty = torch.zeros(count, device=device)
+        if getattr(self, "uncertainty_valid", None) is None or self.uncertainty_valid.shape != (count,):
+            self.uncertainty_valid = torch.zeros(count, dtype=torch.bool, device=device)
+        if getattr(self, "uncertainty_delta_sum", None) is None or self.uncertainty_delta_sum.shape != (count,):
+            self.uncertainty_delta_sum = torch.zeros(count, device=device)
+        if getattr(self, "uncertainty_delta_count", None) is None or self.uncertainty_delta_count.shape != (count,):
+            self.uncertainty_delta_count = torch.zeros(count, device=device)
+
+    def begin_uncertainty_accumulation(self):
+        self._ensure_uncertainty_state()
+        self.uncertainty_delta_sum.zero_()
+        self.uncertainty_delta_count.zero_()
+
+    @torch.no_grad()
+    def record_optimizer_xyz_update(self, xyz_before, xyz_after, valid=True):
+        """Accumulate only xyz movement caused by one optimizer.step()."""
+
+        self._ensure_uncertainty_state()
+        if not valid:
+            return
+        if xyz_before.shape != self._xyz.shape or xyz_after.shape != self._xyz.shape:
+            return
+        delta = torch.linalg.norm(xyz_after.detach() - xyz_before.detach(), dim=1)
+        valid_delta = torch.isfinite(delta)
+        if not bool(valid_delta.any()):
+            return
+        self.uncertainty_delta_sum[valid_delta] += delta[valid_delta]
+        self.uncertainty_delta_count[valid_delta] += 1.0
+
+    @torch.no_grad()
+    def finish_uncertainty_accumulation(self):
+        """Publish this map event's uncertainty for the next map event."""
+
+        self._ensure_uncertainty_state()
+        updated = self.uncertainty_delta_count > 0
+        if bool(updated.any()):
+            self.gaussian_uncertainty[updated] = (
+                self.uncertainty_delta_sum[updated]
+                / self.uncertainty_delta_count[updated]
+            )
+            self.uncertainty_valid[updated] = True
+        self.uncertainty_delta_sum.zero_()
+        self.uncertainty_delta_count.zero_()
 
     def get_covariance(self, scaling_modifier=1):
         return self.covariance_activation(
@@ -303,7 +361,15 @@ class GaussianModel:
         }
         structural = {
             name: _state_to_cpu(getattr(self, name))
-            for name in ("max_radii2D", "xyz_gradient_accum", "denom", "unique_kfIDs", "n_obs")
+            for name in (
+                "max_radii2D",
+                "xyz_gradient_accum",
+                "denom",
+                "unique_kfIDs",
+                "n_obs",
+                "gaussian_uncertainty",
+                "uncertainty_valid",
+            )
             if hasattr(self, name)
         }
         state = {
@@ -354,6 +420,22 @@ class GaussianModel:
                 current = getattr(self, name, None)
                 device = current.device if isinstance(current, torch.Tensor) else "cpu"
                 setattr(self, name, state[name].to(device=device).clone())
+
+        uncertainty_device = self._xyz.device
+        self.gaussian_uncertainty = state.get(
+            "gaussian_uncertainty",
+            torch.zeros(self._xyz.shape[0]),
+        ).to(device=uncertainty_device).clone()
+        self.uncertainty_valid = state.get(
+            "uncertainty_valid",
+            torch.zeros(self._xyz.shape[0], dtype=torch.bool),
+        ).to(device=uncertainty_device).clone().bool()
+        self.uncertainty_delta_sum = torch.zeros(
+            self._xyz.shape[0], device=uncertainty_device
+        )
+        self.uncertainty_delta_count = torch.zeros(
+            self._xyz.shape[0], device=uncertainty_device
+        )
 
         self.active_sh_degree = int(state["active_sh_degree"])
         self.max_sh_degree = int(state["max_sh_degree"])
@@ -494,6 +576,8 @@ class GaussianModel:
         return optimizable_tensors
 
     def prune_points(self, mask):
+        self._ensure_uncertainty_state()
+        mask = mask.to(device=self._xyz.device)
         valid_points_mask = ~mask
         optimizable_tensors = self._prune_optimizer(valid_points_mask)
 
@@ -504,12 +588,17 @@ class GaussianModel:
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
 
-        self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
+        state_mask = valid_points_mask.to(device=self._xyz.device)
+        self.xyz_gradient_accum = self.xyz_gradient_accum[state_mask]
 
-        self.denom = self.denom[valid_points_mask]
-        self.max_radii2D = self.max_radii2D[valid_points_mask]
-        self.unique_kfIDs = self.unique_kfIDs[valid_points_mask.cpu()]
-        self.n_obs = self.n_obs[valid_points_mask.cpu()]
+        self.denom = self.denom[state_mask]
+        self.max_radii2D = self.max_radii2D[state_mask]
+        self.unique_kfIDs = self.unique_kfIDs[state_mask.cpu()]
+        self.n_obs = self.n_obs[state_mask.cpu()]
+        self.gaussian_uncertainty = self.gaussian_uncertainty[state_mask]
+        self.uncertainty_valid = self.uncertainty_valid[state_mask]
+        self.uncertainty_delta_sum = self.uncertainty_delta_sum[state_mask]
+        self.uncertainty_delta_count = self.uncertainty_delta_count[state_mask]
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
@@ -556,6 +645,8 @@ class GaussianModel:
         new_kf_ids=None,
         new_n_obs=None,
     ):
+        self._ensure_uncertainty_state()
+        new_count = int(new_xyz.shape[0])
         d = {
             "xyz": new_xyz,
             "f_dc": new_features_dc,
@@ -576,6 +667,30 @@ class GaussianModel:
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+        self.gaussian_uncertainty = torch.cat(
+            (
+                self.gaussian_uncertainty,
+                torch.zeros(new_count, device=self._xyz.device),
+            )
+        )
+        self.uncertainty_valid = torch.cat(
+            (
+                self.uncertainty_valid,
+                torch.zeros(new_count, dtype=torch.bool, device=self._xyz.device),
+            )
+        )
+        self.uncertainty_delta_sum = torch.cat(
+            (
+                self.uncertainty_delta_sum,
+                torch.zeros(new_count, device=self._xyz.device),
+            )
+        )
+        self.uncertainty_delta_count = torch.cat(
+            (
+                self.uncertainty_delta_count,
+                torch.zeros(new_count, device=self._xyz.device),
+            )
+        )
         if new_kf_ids is not None:
             self.unique_kfIDs = torch.cat((self.unique_kfIDs, new_kf_ids)).int()
         if new_n_obs is not None:

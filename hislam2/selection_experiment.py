@@ -57,9 +57,9 @@ def select_policy_frame_ids(
         return selected
     if method in {"random_k", "random3"}:
         return _sample(all_ids, k, rng)
-    if method in {"current_only", "current_only_k"}:
+    if method in {"current", "current3", "current_only", "current_only_k"}:
         return _sample(current, k, rng)
-    if method in {"historical_only", "historical_only_k"}:
+    if method in {"historical", "historical3", "historical_only", "historical_only_k"}:
         return _sample(historical, k, rng)
     if method in {"mixed", "mixed_k", "mixed3"}:
         current_count = max(1, int(round(k / 3.0)))

@@ -211,6 +211,62 @@ python scripts/run_selection_experiment.py \
   --exclude-opacity-reset
 ```
 
+For the cross-scene replication, use the same three-stage pipeline for `office0`
+and `room1`. The fixed-budget command below repeats each random policy according
+to `--random-repeats`: `random3` samples from all candidates, `current3` samples
+three current-window frames, `historical3` samples three historical frames, and
+`mixed3` samples one current plus two historical frames. `original`,
+`current_all`, and `oracle_top3` remain single deterministic runs per checkpoint.
+
+```bash
+conda activate hislam2
+
+# Replace SCENE with office0 and room1 in separate runs.
+SCENE=office0
+
+python demo.py \
+  --imagedir data/Replica/${SCENE}/colors \
+  --gtdepthdir data/Replica/${SCENE}/depths \
+  --calib calib/replica.txt \
+  --config config/replica_config.yaml \
+  --output outputs/stage1a/${SCENE}_live_v2 \
+  --replay-record-dir outputs/stage1a/replay/${SCENE}_v2 \
+  --seed 0
+
+python scripts/run_single_frame_oracle.py \
+  --replay-root outputs/stage1a/replay/${SCENE}_v2 \
+  --imagedir data/Replica/${SCENE}/colors \
+  --gtdepthdir data/Replica/${SCENE}/depths \
+  --config config/replica_config.yaml \
+  --output outputs/stage1a/oracle/${SCENE}_v2 \
+  --history-count 30 \
+  --heldout-count 32 \
+  --single-frame-iters 5 \
+  --checkpoint-percentages 20 40 60 80
+
+python scripts/run_selection_experiment.py \
+  --replay-root outputs/stage1a/replay/${SCENE}_v2 \
+  --stage1a-root outputs/stage1a/oracle/${SCENE}_v2 \
+  --oracle-csv outputs/stage1a/oracle/${SCENE}_v2/single_frame_gains.csv \
+  --imagedir data/Replica/${SCENE}/colors \
+  --gtdepthdir data/Replica/${SCENE}/depths \
+  --config config/replica_config.yaml \
+  --output outputs/stage1b/${SCENE}_budget65 \
+  --mode fixed_budget \
+  --methods original current_all oracle_top3 random3 current3 historical3 mixed3 \
+  --random-repeats 10 \
+  --optimizer-steps 5 \
+  --total-renders 65 \
+  --checkpoint-percentages 20 40 80 \
+  --exclude-opacity-reset
+```
+
+The new policy rows are auditable in `selection_results.csv`; each row must
+still contain exactly 65 frame renders, 5 backward passes, and 5 optimizer
+steps. The per-method sample count is recorded in
+`selection_method_summary.csv`, and `run_manifest.json` records the repeated
+policy names.
+
 The fixed-K output is `selection_results.csv` and `selection_method_summary.csv`; the fixed-budget output uses the same files. Every fixed-budget row must contain 65 frame renders, 5 backward passes, and 5 optimizer steps. To inspect the 60% reset-sensitive checkpoint separately, rerun either command with `--checkpoint-percentages 60 --include-opacity-reset` and keep it out of the primary aggregate.
 
 ## Run Evaluation
